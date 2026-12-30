@@ -9,7 +9,6 @@ import time
 import logging
 from typing import List, Dict
 from llama_index.core.agent.workflow import AgentWorkflow
-from llama_index.llms.openai import OpenAI
 from llama_index.core import Settings
 from llama_index.embeddings.openai import OpenAIEmbedding
 import asyncio
@@ -17,6 +16,8 @@ import asyncio
 from utils.orchestrator import SimpleOrchestrator
 from utils.memory import ConversationMemory, ChatMessage
 from utils.collection_strategy import COLLECTION_STRATEGY
+from utils.models import create_llm, check_local_server, extra_search_enabled
+from utils.korean_foods import food_reference
 
 # ReAct Agent 상세 로깅을 위한 설정
 # 기본 로깅 레벨은 INFO로 설정 (DEBUG는 너무 많음)
@@ -40,20 +41,8 @@ class FDAAgent:
     def __init__(self):
         # LlamaIndex 전역 설정 (rag_engine과 동일하게 설정)
         Settings.embed_model = OpenAIEmbedding(model="text-embedding-3-small", api_key=os.getenv("OPENAI_API_KEY"))
-        Settings.llm = OpenAI(
-            model="gpt-4.1",
-            temperature=0,
-            api_key=os.getenv("OPENAI_API_KEY"),
-            max_tokens=2000
-        )
-
-        self.response_llm = OpenAI(
-            model="gpt-5.4",
-            temperature=0,
-            api_key=os.getenv("OPENAI_API_KEY"),
-            max_tokens=8000,
-            reasoning_effort="low"
-        )
+        Settings.llm = create_llm("HELPER", max_tokens=2000)
+        self.response_llm = create_llm("ANSWER", max_tokens=8000, reasoning_effort="low")
 
         # ⚡ 전역 싱글톤 서비스 재사용 (BM25 + Reranker + FDA Tools)
         self.orchestrator = SimpleOrchestrator()
@@ -71,7 +60,7 @@ class FDAAgent:
         # 컬렉션 라우팅 기본값 및 보조 LLM
         self.available_collections = ['guidance', 'ecfr', 'gras', 'dwpe', 'fsvp', 'rpm', 'usc']
         self.default_collections = ['guidance', 'ecfr', 'gras', 'dwpe']
-        self.collection_classifier_llm = OpenAI(model="gpt-5.4-nano", temperature=0)
+        self.collection_classifier_llm = create_llm("ROUTER")
 
         # ✅ [수정] 에이전트의 행동 방식을 정의하는 새로운 시스템 프롬프트 (정보 수집 전용)
         system_prompt = """당신은 FDA 규제 정보 수집 전문가입니다.
@@ -217,13 +206,15 @@ Always translate Korean to English before searching.
 - 같은 도구에 유사한 쿼리를 반복하지 마세요.
 - 충분한 정보를 수집했으면 즉시 답변을 생성하세요."""
 
-        self.agent = AgentWorkflow.from_tools_or_functions(
-            tools_or_functions=self.fda_tools,
-            llm=Settings.llm,
-            system_prompt=system_prompt,
-            timeout=90.0,
-            verbose=True,
-        )
+        self.agent = None
+        if extra_search_enabled():
+            self.agent = AgentWorkflow.from_tools_or_functions(
+                tools_or_functions=self.fda_tools,
+                llm=create_llm("AGENT", max_tokens=2000),
+                system_prompt=system_prompt,
+                timeout=90.0,
+                verbose=True,
+            )
 
     def _run_agent(self, query: str) -> str:
         """AgentWorkflow를 동기 컨텍스트에서 실행하는 헬퍼"""
@@ -269,7 +260,7 @@ Always translate Korean to English before searching.
         """
         try:
             # 필터 전용으로 저렴한 모델을 임시로 사용
-            filter_llm = OpenAI(model="gpt-5.4-nano", temperature=0)
+            filter_llm = create_llm("ROUTER")
             
             prompt = f"""
             Is the following user query about the regulations for exporting a specific food item?
@@ -309,6 +300,8 @@ Common Korean foods:
 - 불고기 = Bulgogi (marinated beef)
 - 비빔밥 = Bibimbap (mixed rice bowl)
 - If not listed above, translate and identify the components.
+{food_reference(product_name)}
+If you are not certain of the fish species, write "fish" instead of guessing.
 
 Now analyze '{product_name}' for FDA requirements.
 """
@@ -321,7 +314,7 @@ Return a JSON object with EXACTLY these fields:
 {{
   "ingredients": [list of main components in English],
   "processes": [manufacturing/cooking methods],
-  "allergens": [only FDA major allergens if present: milk, eggs, fish, shellfish, tree nuts, peanuts, wheat, soybeans, sesame],
+  "allergens": [only FDA major allergens if present: milk, eggs, fish, crustacean shellfish (shrimp, crab, lobster; NOT squid, clams, abalone or snails), tree nuts, peanuts, wheat, soybeans, sesame],
   "origin": "Korea" if Korean food else appropriate country,
   "category": "ethnic food" if Korean else appropriate category,
   "subcategories": [relevant subcategories],
@@ -465,12 +458,13 @@ Answer with ONLY the product name or "None":
         """제품 질문을 영어 규정 문구에 맞춘 검색어 하나로 바꾼다"""
         prompt = f"""You write one search query for a database of US food regulations (21 CFR, 21 U.S.C., FDA guidance).
 User question (Korean or English): {query}
-
+{food_reference(query)}
 Rules:
 - The product is food IMPORTED INTO and sold in the United States. Never write "export".
 - Restate only what the user is asking about, in the wording a regulation would use, as one English sentence.
 - Then list 4 to 7 specific requirements that belong to that topic, separated by commas.
 - Do not add topics the user did not ask about. Do not name laws or section numbers.
+- If you are not certain of a fish species, write "fish" instead of guessing.
 Return only the query."""
         
         try:
@@ -652,11 +646,13 @@ Return only a JSON list of the alert numbers, or [] if none."""
   → "who determines major food allergens Congress statutory authority Section 201 legislative power FD&C Act cannot alter FDA role"
   (원본 키워드 "who determines major food allergens" 모두 포함!)
 
+먼저 질문 전체를 뜻을 빠뜨리지 않고 완전한 영어 문장으로 옮긴 뒤, 같은 줄에 키워드를 이어서 쓰세요.
+CFR 조항 번호는 확실한 것만 최대 2개 쓰세요. 번호를 나열하지 마세요.
 변환된 검색 쿼리만 반환하세요 (설명 없이):
 """
         
         try:
-            response = Settings.llm.complete(prompt)
+            response = Settings.llm.complete(prompt, max_tokens=300)
             augmented_query = response.text.strip()
             
             # 🆕 후속 질문인 경우 디버깅 출력
@@ -779,6 +775,7 @@ Use the most relevant collections based on the product characteristics above.
     def chat(self, query: str) -> dict:
         """제품 질문은 분해 + 영어 검색어, 일반 질문은 LLM 증강"""
         try:
+            check_local_server()
             product = self._extract_product_name(query)
             
             if product:
@@ -921,7 +918,7 @@ Use the most relevant collections based on the product characteristics above.
                 print(f"  ✅ 병합 완료: 고품질 {len(high_quality_docs[:5])}개 + 이전 {min(8-len(high_quality_docs[:5]), len(previous_results[:8]))}개 + 현재 {len(current_results)}개 → 총 {len(ranked_results)}개")
             
             # 결과 충분성 평가 및 응답 생성
-            if self._is_parallel_result_sufficient(ranked_results, decomposition or {}):
+            if not extra_search_enabled() or self._is_parallel_result_sufficient(ranked_results, decomposition or {}):
                 # decomposition 있든 없든, 충분하면 직접 답변
                 print("✅ 병렬 검색 결과만으로 충분 - 직접 답변 생성")
                 return self._generate_direct_response(query, ranked_results, decomposition)
@@ -1399,6 +1396,8 @@ Agent가 추가 수집한 정보:
                 }
             }
             
+            check_local_server()
+            
             # 1. 제품 질문 vs 일반 질문 분류
             product = self._extract_product_name(query)
             
@@ -1557,7 +1556,7 @@ Agent가 추가 수집한 정보:
             }
             
             # 5. 충분성 평가
-            is_sufficient = self._is_parallel_result_sufficient(ranked_results, decomposition or {})
+            is_sufficient = not extra_search_enabled() or self._is_parallel_result_sufficient(ranked_results, decomposition or {})
             
             if is_sufficient:
                 # 빠른 경로: 직접 답변

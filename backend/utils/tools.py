@@ -5,7 +5,7 @@ from qdrant_client import QdrantClient, AsyncQdrantClient
 from llama_index.vector_stores.qdrant import QdrantVectorStore
 from llama_index.core import StorageContext
 from llama_index.embeddings.openai import OpenAIEmbedding
-from llama_index.llms.openai import OpenAI
+from utils.models import create_llm
 import os
 from dotenv import load_dotenv
 
@@ -29,7 +29,7 @@ def create_fda_tools():
         dimensions=1536
     )
     
-    llm = OpenAI(model="gpt-5.4-nano", temperature=0)
+    llm = create_llm("ROUTER")
     
     # 실제 존재하는 컬렉션 목록
     actual_collections = ['dwpe', 'ecfr', 'fsvp', 'gras', 'guidance', 'usc'] # RPM 일시적으로 제외
