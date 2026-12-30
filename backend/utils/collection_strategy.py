@@ -73,50 +73,6 @@ COLLECTION_STRATEGY = {
     }
 }
 
-def generate_optimized_query(collection: str, decomposition: dict) -> str:
-    """컬렉션별 최적화된 쿼리 생성"""
-    
-    if collection == 'dwpe':
-        products = ' '.join(decomposition.get('ingredients', []))
-        origin = decomposition.get('origin', '')
-        category = decomposition.get('category', 'food')
-        return f"Import Alert: {category} from {origin} - food safety Products: {products}"
-    
-    elif collection == 'ecfr':
-        processes = ' '.join(decomposition.get('processes', [])[:2])
-        category = decomposition.get('category', 'food')
-        return f"21 CFR: {category} processing - {processes} manufacturing requirements"
-    
-    elif collection == 'fsvp':
-        origin = decomposition.get('origin', 'foreign')
-        category = decomposition.get('category', 'food')
-        return f"FSVP: What are requirements for {category} from {origin} Summary: foreign supplier verification"
-    
-    elif collection == 'gras':
-        ingredients = decomposition.get('ingredients', [])
-        if ingredients:
-            substances = ' '.join(ingredients[:3])
-            return f"GRAS: {substances} - food ingredient use Status: no objection Content: safe for consumption"
-        return "GRAS: food ingredients - general use Status: approved"
-    
-    elif collection == 'guidance':
-        category = decomposition.get('category', 'food')
-        allergens = decomposition.get('allergens', [])
-        if allergens:
-            allergen_text = ' '.join(allergens)
-            return f"Guidance allergen labeling: {allergen_text} requirements Category: {category}"
-        return f"Guidance food labeling: {category} requirements Category: {category}"
-    
-    elif collection == 'rpm':
-        import_type = decomposition.get('import_type', 'commercial')
-        return f"RPM Chapter 9 Section: import procedures {import_type} shipments"
-    
-    elif collection == 'usc':
-        category = decomposition.get('category', 'food')
-        return f"21 U.S.C.: {category} labeling - misbranding adulteration requirements"
-    
-    return f"FDA requirements for {decomposition.get('category', 'food')}"
-
 
 def smart_collection_selection(decomposition: dict) -> list:
     """

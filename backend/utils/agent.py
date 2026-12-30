@@ -461,6 +461,94 @@ Answer with ONLY the product name or "None":
             # 에러 시 안전하게 None 반환
             return None
 
+    def _build_product_search_query(self, query: str) -> str:
+        """제품 질문을 영어 규정 문구에 맞춘 검색어 하나로 바꾼다"""
+        prompt = f"""You write one search query for a database of US food regulations (21 CFR, 21 U.S.C., FDA guidance).
+User question (Korean or English): {query}
+
+Rules:
+- The product is food IMPORTED INTO and sold in the United States. Never write "export".
+- Restate only what the user is asking about, in the wording a regulation would use, as one English sentence.
+- Then list 4 to 7 specific requirements that belong to that topic, separated by commas.
+- Do not add topics the user did not ask about. Do not name laws or section numbers.
+Return only the query."""
+        
+        try:
+            return Settings.llm.complete(prompt).text.strip() or query
+        except Exception as e:
+            print(f"Product query generation failed: {e}")
+            return query
+
+    def _drop_unrelated_alerts(self, query: str, results: List[Dict]) -> List[Dict]:
+        """
+        질문의 제품이나 주제와 무관한 Import Alert를 검색 결과에서 뺀다.
+        
+        관련 있는 경보와 없는 경보의 유사도가 비슷해(예: 0.49와 0.50) 점수 기준으로는 거를 수 없다.
+        """
+        def alert_number(r):
+            found = re.search(r'Import Alert:\s*(\d+-\d+)', r.get('text', '')) if r['collection'] == 'dwpe' else None
+            return found.group(1) if found else None
+        
+        alerts = {alert_number(r): r for r in results if alert_number(r)}
+        if not alerts:
+            return results
+        
+        lines = []
+        for number, r in alerts.items():
+            products = re.search(r'Affected Products: *(.*)', r['text'])
+            lines.append(f"- {number}: {r['title']} | Affected products: {products.group(1)[:150] if products else '-'}")
+        alert_list = "\n".join(lines)
+        prompt = f"""User question about a food product to be imported into the United States:
+{query}
+
+FDA import alerts found by the search:
+{alert_list}
+
+Which of these alerts concern this product (or its ingredients) or the specific problem the question asks about? An alert that covers only a different kind of product does not count.
+Return only a JSON list of the alert numbers, or [] if none."""
+        
+        try:
+            related = set(re.findall(r'\d+-\d+', Settings.llm.complete(prompt).text))
+        except Exception as e:
+            print(f"Import Alert filtering failed: {e}")
+            return results
+        
+        print(f"🚫 Import Alert {len(alerts)}개 중 관련 있는 경보: {sorted(related & alerts.keys())}")
+        return [r for r in results if alert_number(r) is None or alert_number(r) in related]
+
+    def _select_product_sources(self, query: str, decomposition: dict, results: List[Dict]) -> List[Dict]:
+        """
+        제품 질문의 검색 결과를 인용할 순서로 정리한다. 답변에는 상위 8개만 쓰인다.
+        
+        제품 답변은 질문이 무엇이든 Import Alert와 알레르기 표시를 함께 다루므로
+        관련 경보(최대 2개)와 알레르기 표시 방법(1개)은 8개 안에 들게 한다.
+        """
+        results = self._drop_unrelated_alerts(query, results)
+        required = [r for r in results if r['collection'] == 'dwpe'][:2]
+        
+        allergens = decomposition.get('allergens')
+        if allergens:
+            # 생선·갑각류·견과류는 종류까지 적어야 하므로 그 규칙이 나오도록 검색한다
+            found = self.orchestrator.parallel_search(
+                query=f"Declaring {', '.join(allergens)} as a major food allergen on a food label: name of the food source, "
+                      "specific type of tree nut, species of fish or Crustacean shellfish",
+                collections=['guidance'],
+                decomposition=decomposition
+            )
+            required += self.orchestrator.merge_and_rank(found)[:1]
+        
+        # guidance에는 본문이 똑같은 문서가 많아 한 번만 남긴다
+        seen = {r['text'] for r in required}
+        others = []
+        for r in results:
+            if r['text'] not in seen:
+                seen.add(r['text'])
+                others.append(r)
+        
+        slots = 8 - len(required)
+        top = sorted(others[:slots] + required, key=lambda r: r['score'], reverse=True)
+        return top + others[slots:]
+
     def _augment_general_query(self, original_query: str) -> str:
         """일반 질문에 대한 LLM 쿼리 증강 (대화 컨텍스트 포함)"""
         
@@ -689,7 +777,7 @@ Use the most relevant collections based on the product characteristics above.
         return "\n".join(formatted)
 
     def chat(self, query: str) -> dict:
-        """사용자 제안 구조: 제품 질문은 분해, 일반 질문은 LLM 증강"""
+        """제품 질문은 분해 + 영어 검색어, 일반 질문은 LLM 증강"""
         try:
             product = self._extract_product_name(query)
             
@@ -697,7 +785,8 @@ Use the most relevant collections based on the product characteristics above.
                 # 제품 질문: 분해 방식
                 print(f"📦 제품 질문 감지: {product}")
                 decomposition = self._decompose_product(product)
-                search_query = query  # 원본 사용
+                search_query = self._build_product_search_query(query)
+                print(f"✨ 제품 검색어: {search_query[:100]}...")
                 print(f"🔬 제품 분해 완료: {decomposition.get('category')}")
             else:
                 # 일반 질문: LLM 증강 방식
@@ -730,6 +819,8 @@ Use the most relevant collections based on the product characteristics above.
             )
             
             ranked_results = orchestrator.merge_and_rank(parallel_results)
+            if decomposition:
+                ranked_results = self._select_product_sources(query, decomposition, ranked_results)
             print(f"⚡ 병렬 검색 완료: {parallel_results['search_time']:.2f}초, {len(ranked_results)}개 결과")
             
             # 🆕 검색 결과 캐싱
@@ -1314,7 +1405,8 @@ Agent가 추가 수집한 정보:
             if product:
                 print(f"📦 제품 질문 감지: {product}")
                 decomposition = self._decompose_product(product)
-                search_query = query
+                search_query = self._build_product_search_query(query)
+                print(f"✨ 제품 검색어: {search_query[:100]}...")
                 print(f"🔬 제품 분해 완료: {decomposition.get('category')}")
             else:
                 print("🔍 일반 질문 감지 - LLM 증강 적용")
@@ -1352,6 +1444,8 @@ Agent가 추가 수집한 정보:
             )
             
             ranked_results = orchestrator.merge_and_rank(parallel_results)
+            if decomposition:
+                ranked_results = self._select_product_sources(query, decomposition, ranked_results)
             print(f"⚡ 병렬 검색 완료: {parallel_results['search_time']:.2f}초, {len(ranked_results)}개 결과")
             
             # 🆕 검색 결과 캐싱

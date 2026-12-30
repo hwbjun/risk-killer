@@ -8,7 +8,7 @@ from utils.hybrid_search import HybridSearchRanker
 from utils.reranker import CrossEncoderReranker, AuthorityQuestionBooster, RecencyBooster
 from concurrent.futures import ThreadPoolExecutor
 import threading
-from utils.collection_strategy import generate_optimized_query, smart_collection_selection, COLLECTION_STRATEGY
+from utils.collection_strategy import smart_collection_selection, COLLECTION_STRATEGY
 from utils.tools import create_fda_tools
 
 
@@ -112,8 +112,8 @@ class SimpleOrchestrator:
     
     def parallel_search(self, query: str, collections: List[str], decomposition: dict = None) -> Dict[str, Any]:
         """
-        하이브리드 검색: 벡터(Qdrant) + BM25(Elasticsearch) 병합
-        Phase 1 최적화: limit 조정 (5개 → 3개)
+        - 제품 질문(decomposition 있음): query를 그대로 벡터 검색하고 실제 유사도를 점수로 쓴다
+        - 일반 질문: 하이브리드 검색, 벡터(Qdrant) + BM25(Elasticsearch) 병합
         """
         start_time = time.time()
         
@@ -128,8 +128,8 @@ class SimpleOrchestrator:
         print(f"\n🔍 원본 쿼리: {original_query[:60]}...")
         print(f"✨ 증강 쿼리: {augmented_query[:60]}...")
         
-        # 컬렉션별 최적화된 쿼리 생성
-        optimized_queries = self._generate_optimized_queries(collections, decomposition, augmented_query)
+        # 컬렉션별 최적화된 쿼리 생성 (일반 질문용)
+        optimized_queries = {} if decomposition else self._generate_optimized_queries(collections, augmented_query)
         
         # 검색 limit (쿼리 변동성 대응)
         SEARCH_LIMIT = 5  # 컬렉션당 5개
@@ -137,6 +137,11 @@ class SimpleOrchestrator:
         # 병렬 검색 실행
         futures = []
         for collection in collections:
+            if decomposition:
+                future = self.executor.submit(self._search_collection_vector, collection, query, SEARCH_LIMIT)
+                futures.append((collection, future))
+                continue
+            
             collection_query = optimized_queries.get(collection, augmented_query)
             future = self.executor.submit(
                 self._search_collection_hybrid,
@@ -153,7 +158,7 @@ class SimpleOrchestrator:
             "results_by_collection": {}
         }
         
-        print(f"\n📊 컬렉션별 하이브리드 검색 결과 (limit={SEARCH_LIMIT}):")
+        print(f"\n📊 컬렉션별 검색 결과 (limit={SEARCH_LIMIT}):")
         for collection, future in futures:
             try:
                 result = future.result(timeout=15)
@@ -161,7 +166,7 @@ class SimpleOrchestrator:
                 
                 if result:
                     scores = [r['hybrid_score'] for r in result]
-                    print(f"  {collection}: {len(result)}개 결과, 하이브리드 점수: {[f'{s:.3f}' for s in scores[:3]]}")
+                    print(f"  {collection}: {len(result)}개 결과, 점수: {[f'{s:.3f}' for s in scores[:3]]}")
                 else:
                     print(f"  {collection}: 0개 결과")
                     
@@ -171,6 +176,24 @@ class SimpleOrchestrator:
         
         combined["search_time"] = time.time() - start_time
         return combined
+    
+    def _search_collection_vector(self, collection: str, query: str, limit: int = 5) -> List[Dict]:
+        """
+        벡터 검색 결과에 실제 유사도를 점수로 붙인다 (제품 질문용)
+        
+        하이브리드 점수는 컬렉션마다 1위를 0.6으로 맞추므로 컬렉션끼리 비교할 수 없다.
+        그 점수로 합치면 질문과 무관한 컬렉션의 1위도 상위 인용에 들어온다.
+        """
+        return [
+            {
+                'hybrid_score': r.score,
+                'vector_score': r.score,
+                'text': r.payload.get('text', ''),
+                'title': r.payload.get('title', 'N/A'),
+                'url': r.payload.get('url', '')
+            }
+            for r in self._search_collection_sync(collection, query, limit)
+        ]
     
     def _search_collection_hybrid(
             self, 
@@ -220,30 +243,18 @@ class SimpleOrchestrator:
             print(f"Hybrid search error in {collection}: {e}")
             return []
     
-    def _generate_optimized_queries(self, collections: List[str], decomposition: dict = None, raw_query: str = None) -> dict:
-        """컬렉션별 최적화된 쿼리 생성 (전략 문서 기반)"""
+    def _generate_optimized_queries(self, collections: List[str], raw_query: str) -> dict:
+        """일반 질문: 증강된 쿼리에 컬렉션 컨텍스트를 붙인다"""
+        # "Enhanced search query:" 이후 텍스트만 추출
+        if "Enhanced search query:" in raw_query:
+            augmented_part = raw_query.split("Enhanced search query:")[1].strip()
+        else:
+            augmented_part = raw_query
+
         queries = {}
-        
         for collection in collections:
-            if decomposition:
-                # 제품 분해 기반 쿼리 (기존)
-                queries[collection] = generate_optimized_query(collection, decomposition)
-            elif raw_query:
-                # 일반 질문: 증강된 쿼리 활용
-                # "Enhanced search query:" 이후 텍스트만 추출
-                if "Enhanced search query:" in raw_query:
-                    augmented_part = raw_query.split("Enhanced search query:")[1].strip()
-                else:
-                    augmented_part = raw_query
-                
-                # 컬렉션 컨텍스트 추가
-                strategy = COLLECTION_STRATEGY.get(collection, {})
-                context = strategy.get('role', '')
-                queries[collection] = f"{context}: {augmented_part}" if context else augmented_part
-            else:
-                # 폴백: 기본 쿼리
-                queries[collection] = "food import export FDA requirements"
-        
+            context = COLLECTION_STRATEGY.get(collection, {}).get('role', '')
+            queries[collection] = f"{context}: {augmented_part}" if context else augmented_part
         return queries
     
     def merge_and_rank(self, parallel_results: dict, original_query: str = None) -> List[Dict]:
