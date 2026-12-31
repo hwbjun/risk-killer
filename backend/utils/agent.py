@@ -543,6 +543,15 @@ Return only a JSON list of the alert numbers, or [] if none."""
         top = sorted(others[:slots] + required, key=lambda r: r['score'], reverse=True)
         return top + others[slots:]
 
+    @staticmethod
+    def _split_question_and_keywords(text: str) -> tuple:
+        """LLM이 돌려준 QUESTION, KEYWORDS 두 줄을 나눈다. 형식이 다르면 전체를 질문으로 본다."""
+        question = re.search(r'QUESTION:\s*(.+)', text)
+        keywords = re.search(r'KEYWORDS:\s*(.+)', text)
+        if not question:
+            return " ".join(text.split()), ""
+        return question.group(1).strip(), keywords.group(1).strip() if keywords else ""
+
     def _augment_general_query(self, original_query: str) -> str:
         """일반 질문에 대한 LLM 쿼리 증강 (대화 컨텍스트 포함)"""
         
@@ -606,7 +615,9 @@ Return only a JSON list of the alert numbers, or [] if none."""
 - 현재: "누가 승인하나요?"
 - 검색 쿼리: "Who approves facility registration FDA regional office authority registration process approval requirements"
 
-변환된 검색 쿼리만 반환하세요 (설명 없이):
+아래 두 줄만 반환하세요 (설명 없이):
+QUESTION: 이전 맥락을 넣어 혼자서도 뜻이 통하는 완전한 영어 질문
+KEYWORDS: 위에서 만든 검색 쿼리의 영어 키워드
 """
         else:
             # 일반 질문 (컨텍스트 없음)
@@ -646,14 +657,16 @@ Return only a JSON list of the alert numbers, or [] if none."""
   → "who determines major food allergens Congress statutory authority Section 201 legislative power FD&C Act cannot alter FDA role"
   (원본 키워드 "who determines major food allergens" 모두 포함!)
 
-먼저 질문 전체를 뜻을 빠뜨리지 않고 완전한 영어 문장으로 옮긴 뒤, 같은 줄에 키워드를 이어서 쓰세요.
 CFR 조항 번호는 확실한 것만 최대 2개 쓰세요. 번호를 나열하지 마세요.
-변환된 검색 쿼리만 반환하세요 (설명 없이):
+아래 두 줄만 반환하세요 (설명 없이):
+QUESTION: 질문 전체를 뜻을 빠뜨리지 않고 옮긴 완전한 영어 문장. FDA 문서에서 쓰는 용어를 사용
+KEYWORDS: 위에서 만든 영어 키워드
 """
         
         try:
             response = Settings.llm.complete(prompt, max_tokens=300)
-            augmented_query = response.text.strip()
+            english_question, keywords = self._split_question_and_keywords(response.text)
+            augmented_query = f"{english_question} {keywords}".strip()
             
             # 🆕 후속 질문인 경우 디버깅 출력
             if is_followup:
@@ -663,8 +676,9 @@ CFR 조항 번호는 확실한 것만 최대 2개 쓰세요. 번호를 나열하
                     print(f"  - 🏛️ Statutory 감지 - Congress 키워드 추가됨")
                 print(f"  - 증강: {augmented_query}")
             
-            # 원본 쿼리와 증강된 쿼리 결합
-            return f"{original_query}\n\nEnhanced search query: {augmented_query}"
+            # 자료가 영어라서 BM25는 한국어 질문으로 찾을 수 없다. 한국어 질문이면 번역문을 함께 넘긴다
+            translation = f"\n\nEnglish question: {english_question}" if re.search(r'[가-힣]', original_query) else ""
+            return f"{original_query}{translation}\n\nEnhanced search query: {augmented_query}"
             
         except Exception as e:
             print(f"Query augmentation failed: {e}")

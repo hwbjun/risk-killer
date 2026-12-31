@@ -121,6 +121,9 @@ class SimpleOrchestrator:
         if "Enhanced search query:" in query:
             original_query = query.split("Enhanced search query:")[0].strip()
             augmented_query = query
+            # 한국어 질문이면 BM25에는 영어 번역문을 쓴다
+            if "English question:" in original_query:
+                original_query = original_query.split("English question:")[1].strip()
         else:
             original_query = query
             augmented_query = query
@@ -146,7 +149,7 @@ class SimpleOrchestrator:
             future = self.executor.submit(
                 self._search_collection_hybrid,
                 collection,
-                original_query,  # BM25용 (원본)
+                original_query,  # BM25용 (원본, 한국어 질문이면 영어 번역문)
                 collection_query,  # 벡터용 (증강)
                 SEARCH_LIMIT
             )
