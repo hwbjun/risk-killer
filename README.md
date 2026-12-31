@@ -33,7 +33,7 @@ graph TB
     D --> E[Parallel Search<br/>Guidance · FSVP · DWPE · eCFR · USC · GRAS · RPM]
     E --> F[순위 병합<br/>Vector + BM25]
     F --> H{검색 결과 N≤2?}
-    H -->|충분| I[최종 답변 생성<br/>GPT-5.4 스트리밍]
+    H -->|충분| I[최종 답변 생성<br/>GPT-6.2 Sol 스트리밍]
     H -->|부족| J[AgentWorkflow<br/>FunctionAgent + FDA Tools]
     J --> I
     I -->|SSE 토큰| B
@@ -45,7 +45,7 @@ graph TB
 | 기능 | 설명 |
 |------|------|
 | **하이브리드 검색** | PostgreSQL(pgvector) 벡터 검색과 BM25의 등수를 합침(RRF) |
-| **Split LLM 구조** | Agent(GPT-4.1) + 답변 생성(GPT-5.4) + 분류(GPT-5.4-nano) 분리로 비용/속도 최적화 |
+| **Split LLM 구조** | 검색 준비와 분류(GPT-6 Luna) + 답변 생성(GPT-6.2 Sol) 분리로 비용/속도 최적화. 설정으로 로컬 모델 사용 가능 |
 | **AgentWorkflow** | LlamaIndex FunctionAgent 기반, 검색 결과 부족 시(N≤2) 6개 컬렉션에서 도구 자동 선택 |
 | **SSE 토큰 스트리밍** | 실시간 답변 생성, 단계별 상태 표시 (검색 → 평가 → 생성) |
 | **Stop Generation** | 답변 중지 기능, 토큰 보존, 에러 가드 |
@@ -70,7 +70,7 @@ graph TB
 
 | 분류 | 기술 |
 |------|------|
-| **AI/LLM** | GPT-5.4 (답변), GPT-4.1 (Agent), GPT-5.4-nano (분류/필터), LlamaIndex AgentWorkflow |
+| **AI/LLM** | GPT-6.2 Sol (답변), GPT-6 Luna (검색 준비, 분류), LlamaIndex |
 | **검색** | PostgreSQL + pgvector (벡터), BM25 (메모리), 임베딩은 text-embedding-3-small 또는 Qwen3-Embedding-8B |
 | **Backend** | FastAPI, SSE (Server-Sent Events), Python async |
 | **Frontend** | React, Tailwind CSS |
