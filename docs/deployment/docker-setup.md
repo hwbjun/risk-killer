@@ -16,6 +16,8 @@ PROJECT_FDA_1021/
 │   │   ├── collection_strategy.py
 │   │   ├── document_store.py
 │   │   ├── embeddings.py
+│   │   ├── accounts.py (계정과 로그인 기록)
+│   │   ├── login.py (로그인 확인과 API)
 │   │   └── bm25.py
 │   └── evaluation/
 │       ├── evaluator.py
@@ -42,6 +44,9 @@ docker-compose run --rm backend python scripts/load_documents.py
 
 # 빌드 및 실행
 docker-compose up --build
+
+# 처음 한 번: 관리자 계정 만들기 (백엔드가 켜진 상태에서)
+docker-compose exec backend python scripts/create_admin.py
 
 # 백그라운드 실행
 docker-compose up -d

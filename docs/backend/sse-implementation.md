@@ -41,9 +41,9 @@ from sse_starlette import EventSourceResponse
 
 #### SSE 스트리밍 엔드포인트
 ```python
-@app.get("/api/chat/stream")
-async def chat_stream(response: Response, query: str, project_id: Optional[int] = None, model: Optional[str] = None,
-                      owner: str = Depends(visitor)):
+@app.post("/api/chat/stream")
+async def chat_stream(request: ChatRequest, response: Response, owner: str = Depends(owner_of)):
+    query, project_id, model = request.message, request.project_id, request.model
     async def event_generator():
         turn_id, status, answer = None, "stopped", ""
         try:
@@ -62,8 +62,9 @@ async def chat_stream(response: Response, query: str, project_id: Optional[int] 
 위 코드는 줄인 것이다. 전체는 `backend/main.py`에 있다.
 
 **엔드포인트 URL:**
-- `GET /api/chat/stream?query={질문}&project_id={프로젝트ID}`
-- project_id는 선택적 파라미터
+- `POST /api/chat/stream`, 본문은 `{ "message": "질문", "project_id": 1 }`
+- project_id는 선택 사항이다. 보내지 않으면 저장하지 않는다
+- 질문을 주소에 실으면 서버 접속 기록에 남고 바깥 링크로도 질문을 보내게 할 수 있어 본문으로 받는다
 
 ---
 
@@ -133,16 +134,11 @@ const [isUsingSSE, setIsUsingSSE] = useState(false); // SSE 사용 여부 추적
 ```javascript
 const sendMessageSSE = (message, projectId, updatedMessages) => {
   return new Promise((resolve, reject) => {
-    const query = encodeURIComponent(message);
-    const projectParam = projectId ? `&project_id=${projectId}` : '';
-    const url = `${getApiUrl()}/api/chat/stream?query=${query}${projectParam}`;
-    
-    console.log('SSE 연결 시작:', url);
-    
     // SSE 사용 표시
     setIsUsingSSE(true);
     
-    const eventSource = new EventSource(url);
+    // EventSource는 GET만 되므로 fetch로 읽는다 (frontend/src/api.js)
+    const eventSource = openStream('/api/chat/stream', { message, project_id: projectId });
     
     // 상태 메시지를 저장할 임시 변수
     let currentStatusMessage = null;
@@ -438,7 +434,7 @@ npm start
 
 **백엔드 로그 확인:**
 ```
-INFO:     SSE 스트리밍 요청: query='FSVP가 뭐야?', project_id=None
+INFO:     SSE 스트리밍 요청: project_id=None
 📦 제품 질문 감지: None
 🔍 일반 질문 감지 - LLM 증강 적용
 ✨ 증강된 쿼리: FSVP...
@@ -449,7 +445,6 @@ INFO:     SSE 스트리밍 요청: query='FSVP가 뭐야?', project_id=None
 
 **프론트엔드 콘솔 확인:**
 ```
-SSE 연결 시작: http://localhost:8000/api/chat/stream?query=...
 Status 이벤트: {status: "started", message: "질문을 분석하고 있습니다..."}
 Status 이벤트: {status: "searching", message: "FDA 문서를 검색하고 있습니다..."}
 Result 이벤트: {content: "...", citations: [...]}
@@ -462,7 +457,7 @@ Result 이벤트: {content: "...", citations: [...]}
 1. **SSE 연결 제한**: 브라우저당 최대 6개의 동시 SSE 연결 제한이 있습니다. (HTTP/1.1 기준)
 2. **타임아웃**: 서버 또는 프록시에서 장시간 연결을 끊을 수 있으므로, 주기적으로 heartbeat를 전송하는 것이 좋습니다. (현재 구현에서는 0.01초마다 이벤트 전송)
 3. **에러 핸들링**: SSE 연결 실패 시 자동으로 폴백되도록 구현되어 있습니다.
-4. **메모리 관리**: EventSource 객체는 사용 후 반드시 `close()`로 닫아야 메모리 누수를 방지할 수 있습니다.
+4. **메모리 관리**: `openStream`이 돌려준 객체는 쓰고 나면 `close()`로 닫습니다. 답변 중지도 `close()`로 합니다.
 
 ---
 

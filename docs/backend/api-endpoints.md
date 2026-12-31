@@ -1,14 +1,29 @@
 # API Endpoints
 
-## 대화의 주인
-로그인이 없으므로 서버가 브라우저마다 `risk_killer_visitor` 쿠키를 준다(HttpOnly, 1년). 아래 엔드포인트는 모두 이 쿠키의 주인이 만든 대화만 다룬다.
+## 로그인
+`GET /`, `GET /api/me`, `POST /api/login`을 뺀 모든 엔드포인트는 로그인해야 쓸 수 있다. 계정은 관리자만 만든다. 만드는 법은 `docs/deployment/environment-variables.md`에 있다.
 
-- 화면에서 부를 때는 쿠키를 함께 보내야 한다: `fetch(url, { credentials: 'include' })`, `new EventSource(url, { withCredentials: true })`
+- 로그인하면 `risk_killer_login` 쿠키를 준다(HttpOnly, SameSite=Strict, 8시간). 화면에서 부를 때는 `fetch(url, { credentials: 'include' })`로 쿠키를 함께 보낸다
+- 로그인하지 않았으면 401, 임시 비밀번호를 아직 바꾸지 않았거나 관리자가 아니면 403을 보낸다
+- 대화는 만든 계정만 다룰 수 있다. 관리자도 다른 사람의 대화를 볼 수 없다
 - https 앞단(리버스 프록시)을 둘 때는 `X-Forwarded-Proto` 헤더를 넘겨야 쿠키에 `Secure`가 붙는다
+- `LOGIN=off`로 켜면 로그인하지 않는다. 브라우저마다 `risk_killer_visitor` 쿠키(HttpOnly, 1년)를 주고 그 브라우저의 대화만 보여 준다. 아래의 계정 관련 엔드포인트는 404를 보낸다
+
+| 엔드포인트 | 하는 일 | 요청 본문 |
+|---|---|---|
+| `GET /api/me` | 지금 로그인한 사람. 로그인하지 않았으면 `user`가 null이다 | |
+| `POST /api/login` | 로그인. 틀리면 이유를 구별하지 않고 401 | `{ "login", "password" }` |
+| `POST /api/logout` | 이 브라우저의 로그인을 끝낸다 | |
+| `PUT /api/password` | 내 비밀번호를 바꾼다. 다른 곳의 로그인은 끊긴다 | `{ "current", "new" }` |
+| `POST /api/browser-conversations` | 로그인을 붙이기 전에 이 브라우저에서 한 대화를 내 계정으로 옮긴다 | |
+| `GET /api/accounts` | 계정 목록 (관리자) | |
+| `POST /api/accounts` | 계정을 만들고 임시 비밀번호를 한 번 돌려준다 (관리자) | `{ "login", "name", "is_admin" }` |
+| `POST /api/accounts/{id}/reset-password` | 임시 비밀번호를 새로 준다. 로그인은 끊긴다 (관리자) | |
+| `PUT /api/accounts/{id}/active` | 계정을 끄거나 켠다. 끄면 로그인이 바로 끊긴다 (관리자) | `{ "active" }` |
 
 ## Chat Endpoint
 ### POST /api/chat
-채팅 메시지를 받아 ReAct Agent를 통해 FDA 규제 답변을 생성합니다. 화면은 `GET /api/chat/stream`(SSE)이 실패했을 때만 씁니다.
+채팅 메시지를 받아 ReAct Agent를 통해 FDA 규제 답변을 생성합니다. 화면은 `POST /api/chat/stream`(SSE)이 실패했을 때만 씁니다.
 
 `project_id`를 보내면 앞 대화를 이어서 답하고 기록을 저장합니다. 보내지 않으면 저장하지 않습니다.
 
@@ -40,6 +55,9 @@
   "timestamp": "2024-10-24T14:30:00.000000"
 }
 ```
+
+### POST /api/chat/stream
+요청 본문은 `POST /api/chat`과 같고, 답변을 SSE로 조금씩 보냅니다. 질문이 서버 접속 기록에 남지 않도록 주소가 아니라 본문으로 받습니다. 이벤트의 종류는 `sse-implementation.md`에 있습니다.
 
 ## Project Management Endpoints
 
