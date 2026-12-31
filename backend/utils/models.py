@@ -4,7 +4,7 @@
 
 - HELPER_MODEL: 보조 작업 (제품명, 제품 분해, 검색어, 영어 확장, 수입경보 판정)
 - ROUTER_MODEL: 질문에 맞는 컬렉션 고르기
-- AGENT_MODEL:  추가 검색 단계 (기본값 off = 쓰지 않음, 켜려면 gpt-4.1. 도구 호출이 필요해 로컬 서버로는 안 됨)
+- AGENT_MODEL:  추가 검색 단계 (기본값 off = 쓰지 않음, 켜려면 gpt-6-luna. 도구 호출이 필요해 로컬 서버로는 안 됨)
 - ANSWER_MODEL: 답변 쓰기
 
 앞에 "local:"을 붙이면 LOCAL_LLM_URL의 서버를 쓴다. 예) HELPER_MODEL=local:qwen36-27b-awq
@@ -18,11 +18,15 @@ from llama_index.llms.openai_like import OpenAILike
 
 LOCAL_PREFIX = "local:"
 DEFAULTS = {
-    "HELPER": "gpt-4.1",
-    "ROUTER": "gpt-5.4-nano",
+    "HELPER": "gpt-6-luna",
+    "ROUTER": "gpt-6-luna",
     "AGENT": "off",
     "ANSWER": "gpt-6.2-sol",
 }
+
+# OpenAI 추론 모델이 답하기 전에 생각하는 정도. 다른 모델에는 적용되지 않는다.
+# 보조 작업은 none으로 하면 필요한 수입경보를 놓치는 때가 있다. 추가 검색 단계는 none이어야 도구를 부를 수 있다.
+REASONING = {"HELPER": "low", "ROUTER": "low", "AGENT": "none", "ANSWER": "low"}
 
 # llama-index-llms-openai 0.9.1이 아직 모르는 OpenAI 모델. 등록하지 않으면 "Unknown model" 오류가 난다.
 # 값은 입력 길이(토큰)다. 272K를 넘으면 요금이 올라 거기까지만 적었다.
@@ -80,7 +84,7 @@ def create_llm(role: str, max_tokens: int = None, name: str = None, **openai_opt
         temperature=0,
         api_key=os.getenv("OPENAI_API_KEY"),
         max_tokens=max_tokens,
-        **openai_options,
+        **{"reasoning_effort": REASONING[role], **openai_options},
     )
 
 
@@ -106,7 +110,7 @@ def create_answer_llm(name: str = None):
     """답변을 쓰는 LLM. name을 주지 않으면 ANSWER_MODEL을 쓴다."""
     name = name or model_name("ANSWER")
     max_tokens = LOCAL_ANSWER_TOKENS if name.startswith(LOCAL_PREFIX) else 8000
-    return create_llm("ANSWER", max_tokens=max_tokens, name=name, reasoning_effort="low")
+    return create_llm("ANSWER", max_tokens=max_tokens, name=name)
 
 
 def check_local_server():
