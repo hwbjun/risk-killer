@@ -20,8 +20,7 @@ services:
     ports:
       - "8002:8000"
     environment:
-      - QDRANT_URL=${QDRANT_URL}
-      - QDRANT_API_KEY=${QDRANT_API_KEY}
+      - DATABASE_URL=postgresql://risk_killer:${POSTGRES_PASSWORD}@db:5432/risk_killer
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - HELPER_MODEL=${HELPER_MODEL:-}
       - ROUTER_MODEL=${ROUTER_MODEL:-}
@@ -29,36 +28,36 @@ services:
       - ANSWER_MODEL=${ANSWER_MODEL:-}
       - LOCAL_LLM_URL=${LOCAL_LLM_URL:-}
       - LOCAL_LLM_KEY=${LOCAL_LLM_KEY:-}
-      - ELASTICSEARCH_HOST=${ELASTICSEARCH_HOST}
-      - ELASTICSEARCH_USER=${ELASTICSEARCH_USER}
-      - ELASTICSEARCH_PASSWORD=${ELASTICSEARCH_PASSWORD}
+      - EMBED_MODEL=${EMBED_MODEL:-}
+      - LOCAL_EMBED_URL=${LOCAL_EMBED_URL:-}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS}
       - PYTHONUNBUFFERED=1
     volumes:
       - ./backend:/app
     restart: unless-stopped
     depends_on:
-      elasticsearch:
+      db:
         condition: service_healthy
 
-  elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
-    container_name: fda-elasticsearch
+  # 규정 자료 DB. 처음 한 번 자료를 넣어야 백엔드가 켜진다:
+  #   docker compose run --rm backend python scripts/load_documents.py
+  db:
+    image: pgvector/pgvector:0.8.7-pg16
     environment:
-      - discovery.type=single-node
-      - xpack.security.enabled=false
-      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
-    ports:
-      - "9200:9200"
+      - POSTGRES_USER=risk_killer
+      - POSTGRES_DB=risk_killer
+      # 접속 주소에 그대로 들어가므로 영문과 숫자로만 만든다
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?.env에 POSTGRES_PASSWORD를 적어 주세요}
+    # 포트를 밖으로 열지 않는다. 백엔드만 접속한다
     volumes:
-      - es_data:/usr/share/elasticsearch/data
+      - pg_data:/var/lib/postgresql/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
+      test: ["CMD-SHELL", "pg_isready -U risk_killer -d risk_killer"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
 volumes:
-  es_data:
+  pg_data:
     driver: local

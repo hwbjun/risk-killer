@@ -1,33 +1,32 @@
 # utils/tools.py
+from llama_index.core.query_engine import RetrieverQueryEngine
+from llama_index.core.retrievers import BaseRetriever
+from llama_index.core.schema import NodeWithScore, TextNode
 from llama_index.core.tools import QueryEngineTool
-from llama_index.core import VectorStoreIndex
-from qdrant_client import QdrantClient, AsyncQdrantClient
-from llama_index.vector_stores.qdrant import QdrantVectorStore
-from llama_index.core import StorageContext
-from llama_index.embeddings.openai import OpenAIEmbedding
+from utils.embeddings import embed_texts
 from utils.models import create_llm
-import os
-from dotenv import load_dotenv
 
-load_dotenv()
 
-def create_fda_tools():
+class StoreRetriever(BaseRetriever):
+    """LlamaIndex 도구가 규정 자료 DB를 벡터로 찾게 한다"""
+
+    def __init__(self, store, collection: str, limit: int = 5):
+        super().__init__()
+        self._store, self._collection, self._limit = store, collection, limit
+
+    def _retrieve(self, query_bundle):
+        found = self._store.vector_search(self._collection, embed_texts([query_bundle.query_str])[0], self._limit)
+        return [
+            NodeWithScore(
+                node=TextNode(text=r['text'], metadata={'title': r['title'], 'url': r['url'], 'collection': self._collection}),
+                score=r['score'],
+            )
+            for r in found
+        ]
+
+
+def create_fda_tools(store):
     """FDA 컬렉션별 QueryEngineTool 생성 (강화된 description)"""
-    
-    client = QdrantClient(
-        url=os.getenv("QDRANT_URL"),
-        api_key=os.getenv("QDRANT_API_KEY")
-    )
-
-    aclient = AsyncQdrantClient(
-        url=os.getenv("QDRANT_URL"),
-        api_key=os.getenv("QDRANT_API_KEY")
-    )
-    
-    embed_model = OpenAIEmbedding(
-        model="text-embedding-3-small",
-        dimensions=1536
-    )
     
     llm = create_llm("ROUTER")
     
@@ -38,21 +37,7 @@ def create_fda_tools():
     
     for collection_name in actual_collections:
         try:
-            vector_store = QdrantVectorStore(
-                client=client,
-                aclient=aclient,
-                collection_name=collection_name
-            )
-            storage_context = StorageContext.from_defaults(vector_store=vector_store)
-            index = VectorStoreIndex.from_vector_store(
-                vector_store,
-                storage_context=storage_context,
-                embed_model=embed_model
-            )
-            query_engine = index.as_query_engine(
-                llm=llm,
-                similarity_top_k=5
-            )
+            query_engine = RetrieverQueryEngine.from_args(StoreRetriever(store, collection_name), llm=llm)
             
             # 컬렉션별 강화된 description
             if collection_name == "gras":

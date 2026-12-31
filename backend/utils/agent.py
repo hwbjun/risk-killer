@@ -2,7 +2,6 @@
 """
 ReAct 프레임워크를 사용하여 FDA 규제 질문에 답변하는 메인 에이전트.
 """
-import os
 import json
 import re
 import time
@@ -10,7 +9,6 @@ import logging
 from typing import List, Dict
 from llama_index.core.agent.workflow import AgentWorkflow
 from llama_index.core import Settings
-from llama_index.embeddings.openai import OpenAIEmbedding
 import asyncio
 
 from utils.orchestrator import SimpleOrchestrator
@@ -40,11 +38,10 @@ logging.getLogger("sse_starlette").setLevel(logging.WARNING)  # SSE 디버그 �
 class FDAAgent:
     def __init__(self):
         # LlamaIndex 전역 설정 (rag_engine과 동일하게 설정)
-        Settings.embed_model = OpenAIEmbedding(model="text-embedding-3-small", api_key=os.getenv("OPENAI_API_KEY"))
         Settings.llm = create_llm("HELPER", max_tokens=2000)
         self.response_llm = create_answer_llm()
 
-        # ⚡ 전역 싱글톤 서비스 재사용 (BM25 + Reranker + FDA Tools)
+        # ⚡ 전역 싱글톤 서비스 재사용 (검색 DB + FDA Tools)
         self.orchestrator = SimpleOrchestrator()
         self.fda_tools = self.orchestrator.fda_tools  # 싱글톤에서 공유
 
@@ -558,13 +555,10 @@ Return only a JSON list of the alert numbers, or [] if none."""
         return top + others[slots:]
 
     @staticmethod
-    def _split_question_and_keywords(text: str) -> tuple:
-        """LLM이 돌려준 QUESTION, KEYWORDS 두 줄을 나눈다. 형식이 다르면 전체를 질문으로 본다."""
+    def _read_english_question(text: str) -> str:
+        """LLM이 돌려준 QUESTION, KEYWORDS 두 줄에서 질문만 꺼낸다. 형식이 다르면 전체를 질문으로 본다."""
         question = re.search(r'QUESTION:\s*(.+)', text)
-        keywords = re.search(r'KEYWORDS:\s*(.+)', text)
-        if not question:
-            return " ".join(text.split()), ""
-        return question.group(1).strip(), keywords.group(1).strip() if keywords else ""
+        return question.group(1).strip() if question else " ".join(text.split())
 
     @staticmethod
     def _is_followup(query: str) -> bool:
@@ -590,14 +584,22 @@ Return only a JSON list of the alert numbers, or [] if none."""
                 merged.append(result)
         return merged[:12]
 
-    def _augment_general_query(self, original_query: str) -> str:
-        """일반 질문에 대한 LLM 쿼리 증강 (대화 컨텍스트 포함)"""
+    def _build_general_search_query(self, original_query: str) -> str:
+        """
+        일반 질문을 검색에 쓸 영어 질문 하나로 바꾼다. 벡터 검색과 BM25에 똑같이 쓴다.
+        
+        키워드를 길게 덧붙이면 Qwen 임베딩의 검색이 나빠져 질문만 쓴다 (DECISIONS.md 결정 18).
+        """
         
         # 🆕 대화 히스토리 가져오기
         conversation_context = self.memory.get_recent_context_summary()
         
         # 🆕 후속 질문 감지
         is_followup = self._is_followup(original_query)
+        
+        # 자료가 영어라서 영어 질문은 그대로 찾는다. 앞 대화를 이어 묻는 질문은 맥락을 채워야 한다
+        if not re.search(r'[가-힣]', original_query) and not (conversation_context and is_followup):
+            return original_query
         
         # 🆕 이전 답변에서 "statutory" 키워드 발견 + Who 질문이면 특별 처리
         is_who_question = any(w in original_query.lower() for w in ["누구", "who", "권한"])
@@ -701,20 +703,12 @@ KEYWORDS: 위에서 만든 영어 키워드
         
         try:
             response = Settings.llm.complete(prompt, max_tokens=300)
-            english_question, keywords = self._split_question_and_keywords(response.text)
-            augmented_query = f"{english_question} {keywords}".strip()
-            
-            # 🆕 후속 질문인 경우 디버깅 출력
+            english_question = self._read_english_question(response.text)
             if is_followup:
-                print(f"\n🔗 후속 질문 감지!")
-                print(f"  - 원본: {original_query}")
+                print(f"\n🔗 후속 질문 감지! 원본: {original_query}")
                 if has_statutory_in_history:
-                    print(f"  - 🏛️ Statutory 감지 - Congress 키워드 추가됨")
-                print(f"  - 증강: {augmented_query}")
-            
-            # 자료가 영어라서 BM25는 한국어 질문으로 찾을 수 없다. 한국어 질문이면 번역문을 함께 넘긴다
-            translation = f"\n\nEnglish question: {english_question}" if re.search(r'[가-힣]', original_query) else ""
-            return f"{original_query}{translation}\n\nEnhanced search query: {augmented_query}"
+                    print("  - 🏛️ Statutory 감지 - Congress 키워드 추가됨")
+            return english_question or original_query
             
         except Exception as e:
             print(f"Query augmentation failed: {e}")
@@ -792,7 +786,7 @@ Use the most relevant collections based on the product characteristics above.
         return "\n".join(formatted)
 
     def chat(self, query: str, model: str = None) -> dict:
-        """제품 질문은 분해 + 영어 검색어, 일반 질문은 LLM 증강"""
+        """제품 질문은 분해 + 영어 검색어, 일반 질문은 영어 질문으로 검색한다"""
         try:
             check_local_server()
             product = self._extract_product_name(query)
@@ -805,11 +799,11 @@ Use the most relevant collections based on the product characteristics above.
                 print(f"✨ 제품 검색어: {search_query[:100]}...")
                 print(f"🔬 제품 분해 완료: {decomposition.get('category')}")
             else:
-                # 일반 질문: LLM 증강 방식
-                print("🔍 일반 질문 감지 - LLM 증강 적용")
+                # 일반 질문: 영어 질문 하나로 바꾼다
+                print("🔍 일반 질문 감지")
                 decomposition = None
-                search_query = self._augment_general_query(query)  # 여기서 증강!
-                print(f"✨ 증강된 쿼리: {search_query[:100]}...")
+                search_query = self._build_general_search_query(query)
+                print(f"✨ 검색 문장: {search_query[:100]}...")
                 classification = self._classify_question(query)
                 collections = self._select_collections(classification)
                 print(f"🧭 질문 분류 결과: {classification}")
@@ -829,7 +823,7 @@ Use the most relevant collections based on the product characteristics above.
             
             # 병렬 검색 실행
             parallel_results = orchestrator.parallel_search(
-                query=search_query,  # 증강된 또는 원본
+                query=search_query,
                 collections=collections,
                 decomposition=decomposition
             )
@@ -876,7 +870,8 @@ Use the most relevant collections based on the product characteristics above.
 """
                 else:
                     enhanced_query = f"""
-{search_query}
+질문: {query}
+검색 문장: {search_query}
 
 ## 검색된 FDA 문서들
 {search_summary}
@@ -1333,10 +1328,10 @@ Agent가 추가 수집한 정보:
                 print(f"✨ 제품 검색어: {search_query[:100]}...")
                 print(f"🔬 제품 분해 완료: {decomposition.get('category')}")
             else:
-                print("🔍 일반 질문 감지 - LLM 증강 적용")
+                print("🔍 일반 질문 감지")
                 decomposition = None
-                search_query = self._augment_general_query(query)
-                print(f"✨ 증강된 쿼리: {search_query[:100]}...")
+                search_query = self._build_general_search_query(query)
+                print(f"✨ 검색 문장: {search_query[:100]}...")
                 classification = self._classify_question(query)
                 collections = self._select_collections(classification)
                 print(f"🧭 질문 분류 결과: {classification}")
@@ -1476,7 +1471,8 @@ Agent가 추가 수집한 정보:
 """
                 else:
                     enhanced_query = f"""
-{search_query}
+질문: {query}
+검색 문장: {search_query}
 
 ## 검색된 FDA 문서들
 {search_summary}

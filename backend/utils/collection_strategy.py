@@ -1,6 +1,6 @@
 # utils/collection_strategy.py
 """
-실제 Qdrant 컬렉션에 맞춘 검색 전략 정의
+실제 컬렉션에 맞춘 검색 전략 정의
 """
 
 COLLECTION_STRATEGY = {
