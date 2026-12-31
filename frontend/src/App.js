@@ -47,6 +47,8 @@ const FDAChatbot = () => {
   const fileInputRef = useRef(null);
   const chatAreaRef = useRef(null);
   const eventSourceRef = useRef(null);  // SSE 중지 기능을 위한 외부 접근 ref
+  const [modelChoices, setModelChoices] = useState([]);  // 고를 수 있는 답변 모델 (첫 번째가 기본)
+  const [answerModel, setAnswerModel] = useState(null);
 
   const currentProject = projects.find(p => p.active);
   
@@ -238,12 +240,24 @@ const FDAChatbot = () => {
     });
   };
 
+  // 답변 모델 목록을 받아온다. 실패하면 스위치를 숨기고 서버의 기본 모델을 쓴다.
+  useEffect(() => {
+    fetch(`${getApiUrl()}/api/models`)
+      .then(res => (res.ok ? res.json() : { choices: [] }))
+      .then(({ choices }) => {
+        setModelChoices(choices);
+        setAnswerModel(choices[0]?.id || null);
+      })
+      .catch(err => console.error('답변 모델 목록 오류:', err));
+  }, []);
+
   // SSE를 사용한 스트리밍 메시지 전송
   const sendMessageSSE = (message, projectId, updatedMessages) => {
     return new Promise((resolve, reject) => {
       const query = encodeURIComponent(message);
       const projectParam = projectId ? `&project_id=${projectId}` : '';
-      const url = `${getApiUrl()}/api/chat/stream?query=${query}${projectParam}`;
+      const modelParam = answerModel ? `&model=${encodeURIComponent(answerModel)}` : '';
+      const url = `${getApiUrl()}/api/chat/stream?query=${query}${projectParam}${modelParam}`;
       
       console.log('SSE 연결 시작:', url);
       
@@ -355,6 +369,7 @@ const FDAChatbot = () => {
             cfr_references: data.cfr_references || [],
             sources: data.sources || [],
             citations: data.citations || [],
+            model: modelChoices.length > 1 ? data.model : null,
             isStreaming: false,
             timestamp: new Date().toISOString()
           };
@@ -457,7 +472,8 @@ const FDAChatbot = () => {
         body: JSON.stringify({
           message: message,
           project_id: projectId,
-          language: 'ko'
+          language: 'ko',
+          model: answerModel
         }),
       });
 
@@ -570,6 +586,7 @@ const FDAChatbot = () => {
           cfr_references: apiResponse.cfr_references || [],
           sources: apiResponse.sources || [],
           citations: apiResponse.citations || [],
+          model: modelChoices.length > 1 ? apiResponse.model : null,
           responseTime: apiResponse.responseTime || elapsedTime,
           agentResponseTime: apiResponse.agentResponseTime,
           timestamp: apiResponse.timestamp
@@ -981,6 +998,9 @@ const FDAChatbot = () => {
         onCreateProject={createNewProject}
         onSelectProject={selectProject}
         onDeleteProject={deleteProject}
+        modelChoices={modelChoices}
+        answerModel={answerModel}
+        onSelectModel={setAnswerModel}
       />
 
       {/* 메인 컨텐츠 - 넓은 레이아웃 */}

@@ -10,6 +10,7 @@ import json
 import asyncio
 
 from utils.agent import FDAAgent
+from utils.models import answer_choices
 import time
 from datetime import datetime
 from utils.orchestrator import initialize_global_services
@@ -47,6 +48,7 @@ class ChatRequest(BaseModel):
     message: str
     project_id: Optional[int] = None
     language: Optional[str] = None
+    model: Optional[str] = None  # 화면에서 고른 답변 모델
 
 class ChatResponse(BaseModel):
     content: str
@@ -54,6 +56,7 @@ class ChatResponse(BaseModel):
     cfr_references: List[Dict] = []
     sources: List[str] = []
     citations: List[Dict] = []  # ← 이 줄 추가!
+    model: Optional[str] = None
     # 시간 정보
     responseTime: float = 0
     agentResponseTime: float = 0
@@ -68,6 +71,16 @@ async def startup_event():
 @app.get("/")
 async def root():
     return {"message": "FDA Export Assistant API - ReAct Agent"}
+
+@app.get("/api/models")
+def list_answer_models():
+    """화면의 답변 모델 스위치에 쓸 목록"""
+    return {"choices": answer_choices()}
+
+def _check_model(model: Optional[str]):
+    """정해 둔 모델만 받는다"""
+    if model and model not in [c["id"] for c in answer_choices()]:
+        raise HTTPException(status_code=400, detail="고를 수 없는 답변 모델입니다.")
 
 def _extract_citations(text: str) -> Dict[str, List]:
     """Very lightweight citation extractor to surface common CFR links."""
@@ -99,6 +112,7 @@ async def chat(request: ChatRequest):
 
     if not fda_agent:
         raise HTTPException(status_code=500, detail="Agent is not available.")
+    _check_model(request.model)
     
     try:
         project_id = request.project_id
@@ -118,7 +132,7 @@ async def chat(request: ChatRequest):
         
         # 에이전트 실행 시간 측정
         agent_start_time = time.time()
-        agent_response = agent.chat(request.message)
+        agent_response = agent.chat(request.message, model=request.model)
         agent_end_time = time.time()
         
         logger.info("Agent generated a response.")
@@ -149,6 +163,7 @@ async def chat(request: ChatRequest):
             cfr_references=cfr_references,
             sources=sources,
             citations=agent_response.get("citations", []),  # ← 이 줄 추가!
+            model=agent_response.get("model"),
             responseTime=total_response_time,
             agentResponseTime=agent_response_time,
             timestamp=datetime.now().isoformat(),
@@ -198,10 +213,11 @@ async def reset_project_conversation(project_id: int):
         return {"message": "새로운 대화가 시작되었습니다."}
 
 @app.get("/api/chat/stream")
-async def chat_stream(query: str, project_id: Optional[int] = None):
+async def chat_stream(query: str, project_id: Optional[int] = None, model: Optional[str] = None):
     """SSE를 사용한 스트리밍 채팅 엔드포인트"""
     if not fda_agent:
         raise HTTPException(status_code=500, detail="Agent is not available.")
+    _check_model(model)
     
     logger.info(f"SSE 스트리밍 요청: query='{query}', project_id={project_id}")
     
@@ -220,7 +236,7 @@ async def chat_stream(query: str, project_id: Optional[int] = None):
         
         try:
             # Agent의 chat_stream 메서드를 호출
-            async for event in agent.chat_stream(query):
+            async for event in agent.chat_stream(query, model=model):
                 event_type = event.get("type", "message")
                 event_data = event.get("data", {})
                 

@@ -169,6 +169,11 @@ const MessageList = ({ messages, isTyping, isUsingSSE, elapsedTime, onGenerateCh
               </div>
             )}
 
+            {/* 두 모델을 비교할 수 있게 누가 썼는지 표시 */}
+            {message.type === 'bot' && message.model && (
+              <div className="mt-3 text-xs text-gray-400">답변 모델: {message.model}</div>
+            )}
+
             {/* 응답 시간 표시 */}
             {message.type === 'bot' && (message.responseTime || message.agentResponseTime) && (
               <div className="flex items-center gap-2 mt-3 text-xs text-gray-500 border-t border-purple-100 pt-2 response-time">

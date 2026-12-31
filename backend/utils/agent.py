@@ -16,7 +16,7 @@ import asyncio
 from utils.orchestrator import SimpleOrchestrator
 from utils.memory import ConversationMemory, ChatMessage
 from utils.collection_strategy import COLLECTION_STRATEGY
-from utils.models import create_llm, check_local_server, extra_search_enabled
+from utils.models import create_answer_llm, create_llm, check_local_server, extra_search_enabled, model_label, model_name
 from utils.korean_foods import food_reference
 
 # ReAct Agent 상세 로깅을 위한 설정
@@ -42,7 +42,7 @@ class FDAAgent:
         # LlamaIndex 전역 설정 (rag_engine과 동일하게 설정)
         Settings.embed_model = OpenAIEmbedding(model="text-embedding-3-small", api_key=os.getenv("OPENAI_API_KEY"))
         Settings.llm = create_llm("HELPER", max_tokens=2000)
-        self.response_llm = create_llm("ANSWER", max_tokens=8000, reasoning_effort="low")
+        self.response_llm = create_answer_llm()
 
         # ⚡ 전역 싱글톤 서비스 재사용 (BM25 + Reranker + FDA Tools)
         self.orchestrator = SimpleOrchestrator()
@@ -235,10 +235,17 @@ Always translate Korean to English before searching.
         else:
             return asyncio.run(_exec())
 
-    def _stream_response(self, prompt: str):
-        """response_llm을 스트리밍 호출하여 (delta, full_text) 튜플을 yield"""
+    def _answer_llm(self, model: str = None):
+        """화면에서 고른 답변 모델. 고르지 않았으면 기본 모델을 쓴다."""
+        if not model or model == model_name("ANSWER"):
+            return self.response_llm
+        return create_answer_llm(model)
+
+    def _stream_response(self, prompt: str, model: str = None):
+        """답변 모델을 스트리밍 호출하여 (delta, full_text) 튜플을 yield"""
+        llm = self._answer_llm(model)
         full_text = ""
-        for chunk in self.response_llm.stream_complete(prompt):
+        for chunk in llm.stream_complete(prompt):
             delta = chunk.delta or ""
             if delta:
                 full_text += delta
@@ -247,7 +254,7 @@ Always translate Korean to English before searching.
         if not full_text.strip():
             print("⚠️ 스트림 빈 응답 감지 - 1회 재시도")
             full_text = ""
-            for chunk in self.response_llm.stream_complete(prompt):
+            for chunk in llm.stream_complete(prompt):
                 delta = chunk.delta or ""
                 if delta:
                     full_text += delta
@@ -786,7 +793,7 @@ Use the most relevant collections based on the product characteristics above.
         
         return "\n".join(formatted)
 
-    def chat(self, query: str) -> dict:
+    def chat(self, query: str, model: str = None) -> dict:
         """제품 질문은 분해 + 영어 검색어, 일반 질문은 LLM 증강"""
         try:
             check_local_server()
@@ -935,7 +942,7 @@ Use the most relevant collections based on the product characteristics above.
             if not extra_search_enabled() or self._is_parallel_result_sufficient(ranked_results, decomposition or {}):
                 # decomposition 있든 없든, 충분하면 직접 답변
                 print("✅ 병렬 검색 결과만으로 충분 - 직접 답변 생성")
-                return self._generate_direct_response(query, ranked_results, decomposition)
+                return self._generate_direct_response(query, ranked_results, decomposition, model)
             else:
                 # ReAct Agent로 추가 정보 수집
                 print("🔄 ReAct Agent로 추가 정보 수집")
@@ -987,7 +994,8 @@ Use the most relevant collections based on the product characteristics above.
                     query=query,
                     parallel_results=ranked_results,
                     agent_info=collected_info,
-                    decomposition=decomposition
+                    decomposition=decomposition,
+                    model=model
                 )
             
         except Exception as e:
@@ -1171,14 +1179,15 @@ Question: "{query}"
             "keywords": list(set(r['collection'] for r in results[:8])),
         }
 
-    def _generate_direct_response(self, query: str, results: List[Dict], decomposition: dict) -> dict:
+    def _generate_direct_response(self, query: str, results: List[Dict], decomposition: dict, model: str = None) -> dict:
         """병렬 검색 결과만으로 직접 답변 생성 (non-stream 엔드포인트용)"""
         prepared = self._prepare_direct_response(query, results, decomposition)
 
-        response = self.response_llm.complete(prepared["prompt"])
+        llm = self._answer_llm(model)
+        response = llm.complete(prepared["prompt"])
         if not response.text.strip():
             print("⚠️ 빈 응답 감지 - 1회 재시도")
-            response = self.response_llm.complete(prepared["prompt"])
+            response = llm.complete(prepared["prompt"])
 
         return {
             "content": response.text,
@@ -1186,6 +1195,7 @@ Question: "{query}"
             "cfr_references": [],
             "sources": prepared["sources"],
             "keywords": prepared["keywords"],
+            "model": model_label(model or model_name("ANSWER")),
         }
 
     def _build_product_prompt(self, query, decomposition, full_context, source_list):
@@ -1216,6 +1226,7 @@ Question: "{query}"
 - "제품 특성"은 추정한 참고 정보입니다. 항목 이름(storage_type 등)을 답변에 쓰지 마세요.
 - 생선과 갑각류 알레르기를 다룰 때는 종(예: 멸치, 새우)까지 표시해야 하는지 확인해 쓰세요.
 - 질문이 영어여도 한국어로 답하세요. 재료 이름은 한국에서 쓰는 말로 옮기세요(예: fish sauce → 액젓, salted shrimp → 새우젓, crustacean shellfish → 갑각류).
+- 백틱(`) 기호는 쓰지 마세요. 라벨에 적는 영어 문구는 큰따옴표로 묶으세요(예: "Nutrition Facts").
 """
 
     def _build_general_prompt(self, query, full_context, source_list, agent_info=None):
@@ -1279,8 +1290,8 @@ Agent가 추가 수집한 정보:
 
 **🌏 언어 규칙 (최우선!):**
 - 질문이 영어든 한국어든 상관없이 **무조건 한국어로만 답변하세요.**
-- 답변에 영어를 섞지 마세요. 모든 내용을 한국어로 작성하세요.
-- 예외 없이 100% 한국어로 답변하세요.
+- 문장은 한국어로 쓰되, 규정 번호와 단위, 정해진 이름은 원래 표기 그대로 쓰세요(예: 21 CFR 101.9(c), 비타민 A, 12제곱인치, Contains).
+- 백틱(`) 기호는 쓰지 마세요. 라벨에 적는 영어 문구는 큰따옴표로 묶으세요(예: "Nutrition Facts").
 """
 
     def _prepare_response_with_agent_info(
@@ -1314,17 +1325,19 @@ Agent가 추가 수집한 정보:
         query: str,
         parallel_results: List[Dict],
         agent_info: str,
-        decomposition: dict
+        decomposition: dict,
+        model: str = None
     ) -> dict:
         """병렬 검색 + Agent 수집 정보를 종합하여 답변 생성 (non-stream 엔드포인트용)"""
         prepared = self._prepare_response_with_agent_info(
             query, parallel_results, agent_info, decomposition
         )
 
-        response = self.response_llm.complete(prepared["prompt"])
+        llm = self._answer_llm(model)
+        response = llm.complete(prepared["prompt"])
         if not response.text.strip():
             print("⚠️ 빈 응답 감지 - 1회 재시도")
-            response = self.response_llm.complete(prepared["prompt"])
+            response = llm.complete(prepared["prompt"])
 
         return {
             "content": response.text,
@@ -1332,6 +1345,7 @@ Agent가 추가 수집한 정보:
             "cfr_references": [],
             "sources": prepared["sources"],
             "keywords": prepared["keywords"],
+            "model": model_label(model or model_name("ANSWER")),
         }
 
     def _generate_fallback_response(self, query: str) -> str:
@@ -1375,7 +1389,7 @@ Agent가 추가 수집한 정보:
         self.search_results_cache = []
         # AgentWorkflow는 run()마다 새 컨텍스트를 생성하므로 별도 리셋 불필요
 
-    async def chat_stream(self, query: str):
+    async def chat_stream(self, query: str, model: str = None):
         """
         SSE 스트리밍 방식으로 중간 상태와 최종 답변을 생성합니다.
         각 처리 단계마다 이벤트를 yield하여 실시간 피드백을 제공합니다.
@@ -1576,7 +1590,7 @@ Agent가 추가 수집한 정보:
                 print(f"🤖 LLM 스트리밍 중... (프롬프트: {len(prepared['prompt'])}자)")
 
                 full_text = ""
-                for delta, full_text in self._stream_response(prepared["prompt"]):
+                for delta, full_text in self._stream_response(prepared["prompt"], model):
                     yield {"type": "token", "data": {"chunk": delta}}
                     await asyncio.sleep(0)  # 이벤트 루프에 제어 반환 → SSE flush
 
@@ -1597,6 +1611,7 @@ Agent가 추가 수집한 정보:
                         "cfr_references": [],
                         "sources": prepared["sources"],
                         "keywords": prepared["keywords"],
+                        "model": model_label(model or model_name("ANSWER")),
                     }
                 }
 
@@ -1695,7 +1710,7 @@ Agent가 추가 수집한 정보:
                 print(f"🤖 LLM 스트리밍 중... (프롬프트: {len(prepared['prompt'])}자)")
 
                 full_text = ""
-                for delta, full_text in self._stream_response(prepared["prompt"]):
+                for delta, full_text in self._stream_response(prepared["prompt"], model):
                     yield {"type": "token", "data": {"chunk": delta}}
                     await asyncio.sleep(0)  # 이벤트 루프에 제어 반환 → SSE flush
 
@@ -1716,6 +1731,7 @@ Agent가 추가 수집한 정보:
                         "cfr_references": [],
                         "sources": prepared["sources"],
                         "keywords": prepared["keywords"],
+                        "model": model_label(model or model_name("ANSWER")),
                     }
                 }
             
