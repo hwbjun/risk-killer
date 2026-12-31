@@ -23,6 +23,60 @@ const EXAMPLE_QUESTIONS = [
   }
 ];
 
+const NO_MESSAGES = [];
+const ERROR_TEXT = '죄송합니다. 처리 중 오류가 발생했습니다. 다시 시도해주세요.';
+const STOPPED_TEXT = '(답변이 중단되었습니다)';
+const EMPTY_ANSWER = { error: ERROR_TEXT, stopped: STOPPED_TEXT, running: '(아직 답변이 끝나지 않았습니다)' };
+const DELETE_WARNING = '질문과 답변 기록이 모두 지워지고 되돌릴 수 없습니다.';
+
+// API URL 가져오기 헬퍼 함수
+const getApiUrl = () => {
+  // 빌드 시점 REACT_APP_API_URL이 있으면 그대로 사용 (로컬 개발용)
+  if (process.env.REACT_APP_API_URL) {
+    return process.env.REACT_APP_API_URL;
+  }
+
+  // 런타임 window.location 기반 동적 판단 (EC2 프로덕션 등)
+  const origin = window.location.origin;
+
+  // IP 직접 접속: :3001 → :8002 (docker-compose 포트 매핑과 일치)
+  if (origin.includes(':3001')) {
+    return origin.replace(':3001', ':8002');
+  }
+
+  // 도메인 접속: Nginx 리버스 프록시 뒤에 있다고 가정 → origin 그대로
+  return origin;
+};
+
+// 서버는 쿠키로 브라우저를 구분하므로 요청마다 쿠키를 함께 보낸다
+const callApi = async (path, options = {}) => {
+  const response = await fetch(`${getApiUrl()}${path}`, { credentials: 'include', ...options });
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({ detail: 'Unknown server error' }));
+    throw new Error(`HTTP error! status: ${response.status}, message: ${errorData.detail}`);
+  }
+  return response.json();
+};
+
+const postJson = (method, body) => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body)
+});
+
+// 저장된 질문과 답변을 화면의 메시지로 바꾼다
+const toMessages = (turns) => turns.flatMap(turn => [
+  { id: `${turn.id}-question`, type: 'user', content: turn.question },
+  {
+    id: `${turn.id}-answer`,
+    type: 'bot',
+    content: turn.answer || EMPTY_ANSWER[turn.status],
+    citations: turn.citations,
+    model: turn.model,
+    isStreaming: false
+  }
+]);
+
 const FDAChatbot = () => {
   // PWA 상태 관리
   const [isOnline, setIsOnline] = useState(navigator.onLine);
@@ -30,12 +84,11 @@ const FDAChatbot = () => {
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [installPromptShown, setInstallPromptShown] = useState(false);  // 세션 내 1회 제어
   
-  const [projects, setProjects] = useState([]);
+  const [projects, setProjects] = useState([]);  // 최근에 만든 것부터
 
-  // 프로젝트별 메시지를 저장하는 객체 (초기 메시지 제거)
+  // 프로젝트 번호별 메시지. 아직 불러오지 않은 프로젝트는 들어 있지 않다
   const [projectMessages, setProjectMessages] = useState({});
 
-  const [messages, setMessages] = useState([]);
   const [inputMessage, setInputMessage] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [isUsingSSE, setIsUsingSSE] = useState(false); // SSE 사용 여부 추적
@@ -47,10 +100,18 @@ const FDAChatbot = () => {
   const fileInputRef = useRef(null);
   const chatAreaRef = useRef(null);
   const eventSourceRef = useRef(null);  // SSE 중지 기능을 위한 외부 접근 ref
+  const answeringRef = useRef(null);  // 답변을 받고 있는 프로젝트 번호
+  const loadingRef = useRef(Promise.resolve());  // 저장된 대화를 불러오는 중이면 끝날 때까지 질문을 보내지 않는다
   const [modelChoices, setModelChoices] = useState([]);  // 고를 수 있는 답변 모델 (첫 번째가 기본)
   const [answerModel, setAnswerModel] = useState(null);
 
   const currentProject = projects.find(p => p.active);
+  const currentId = currentProject ? currentProject.id : 0;  // 0: 프로젝트를 고르지 않은 화면
+  const messages = projectMessages[currentId] || NO_MESSAGES;
+
+  const updateMessages = (projectId, change) => {
+    setProjectMessages(prev => ({ ...prev, [projectId]: change(prev[projectId] || []) }));
+  };
   
   // PWA 설치 프롬프트 처리
   // Service Worker는 제거됨 - FDA 챗봇은 실시간 LLM 응답이 필요하므로 캐싱이 역효과.
@@ -78,18 +139,6 @@ const FDAChatbot = () => {
       window.removeEventListener('offline', handleOffline);
     };
   }, []);
-
-  // 프로젝트가 변경될 때마다 메시지 로드
-  useEffect(() => {
-    if (currentProject) {
-      const currentProjectMessages = projectMessages[currentProject.id] || [];
-      setMessages(currentProjectMessages);
-    } else {
-      setMessages([]);
-    }
-  }, [currentProject?.id, projects]);
-
-  
 
   useEffect(() => {
     if (chatAreaRef.current) {
@@ -134,79 +183,88 @@ const FDAChatbot = () => {
       offline: true,
       citations: []  // ← 이 줄 추가!
     };
-    setMessages(prev => [...prev, offlineMessage]);
+    updateMessages(currentId, prev => [...prev, offlineMessage]);
   };
 
-  const createNewProject = () => {
-    const projectName = prompt('새 프로젝트 이름을 입력하세요:');
-    if (projectName) {
-      const newProjectId = Date.now();
-      const newProject = {
-        id: newProjectId,
-        name: projectName,
-        active: true,
-        progress: 0
-      };
-      
-      // 현재 메시지를 현재 프로젝트에 저장 (현재 프로젝트가 있는 경우에만)
-      if (currentProject) {
-        setProjectMessages(prev => ({
-          ...prev,
-          [currentProject.id]: messages
-        }));
+  // 새로고침해도 보던 프로젝트가 열리게 이 탭에 번호를 남긴다
+  const activateProject = (projectId) => {
+    if (projectId) {
+      sessionStorage.setItem('activeProject', projectId);
+    } else {
+      sessionStorage.removeItem('activeProject');
+    }
+    setProjects(prev => prev.map(p => ({ ...p, active: p.id === projectId })));
+  };
+
+  const loadMessages = async (projectId) => {
+    try {
+      const turns = await callApi(`/api/project/${projectId}/messages`);
+      setProjectMessages(prev => ({ ...prev, [projectId]: toMessages(turns) }));
+    } catch (error) {
+      console.error('대화 불러오기 오류:', error);
+      alert('저장된 대화를 불러오지 못했습니다. 잠시 후 새로고침해 주세요.');
+    }
+  };
+
+  // 저장된 프로젝트 목록과 이 탭에서 보던 대화를 불러온다
+  useEffect(() => {
+    const load = async () => {
+      try {
+        const saved = await callApi('/api/projects');
+        const activeId = Number(sessionStorage.getItem('activeProject'));
+        if (saved.some(p => p.id === activeId)) {
+          await loadMessages(activeId);
+        }
+        setProjects(saved.map(p => ({ ...p, active: p.id === activeId })));
+      } catch (error) {
+        console.error('프로젝트 목록 오류:', error);
       }
-      
-      // 새 프로젝트 추가 (기존 프로젝트가 있으면 비활성화)
-      setProjects(prev => {
-        const updatedProjects = prev.map(p => ({ ...p, active: false }));
-        return [...updatedProjects, newProject];
-      });
-      
-      // 새 프로젝트의 빈 메시지 배열 생성
-      setProjectMessages(prev => ({
-        ...prev,
-        [newProjectId]: []
-      }));
-      
-      // 현재 화면 메시지를 빈 배열로 설정
-      setMessages([]);
+    };
+    loadingRef.current = load();
+  }, []);
+
+  const saveProjectName = (projectId, name) =>
+    callApi(`/api/project/${projectId}`, postJson('PUT', { name }));
+
+  // 프로젝트를 저장하고 연다
+  const addProject = async (name) => {
+    const project = { id: Date.now(), name };
+    await loadingRef.current;
+    await saveProjectName(project.id, name);
+    setProjects(prev => [project, ...prev]);
+    setProjectMessages(prev => ({ ...prev, [project.id]: [] }));
+    activateProject(project.id);
+    return project;
+  };
+
+  const createNewProject = async () => {
+    const name = (prompt('새 프로젝트 이름을 입력하세요:') || '').trim();
+    if (!name) return;
+    try {
+      await addProject(name);
+    } catch (error) {
+      console.error('프로젝트 저장 오류:', error);
+      alert('프로젝트를 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    }
+  };
+
+  const renameProject = async (project) => {
+    const name = (prompt('프로젝트 이름을 변경하세요:', project.name) || '').trim();
+    if (!name) return;
+    try {
+      await saveProjectName(project.id, name);
+      setProjects(prev => prev.map(p => (p.id === project.id ? { ...p, name } : p)));
+    } catch (error) {
+      console.error('프로젝트 이름 변경 오류:', error);
+      alert('이름을 바꾸지 못했습니다. 잠시 후 다시 시도해 주세요.');
     }
   };
 
   const selectProject = (projectId) => {
-    // 현재 메시지를 현재 프로젝트에 저장
-    if (currentProject) {
-      setProjectMessages(prev => ({
-        ...prev,
-        [currentProject.id]: messages
-      }));
+    activateProject(projectId);
+    if (!projectMessages[projectId]) {
+      loadingRef.current = loadMessages(projectId);
     }
-    
-    // 프로젝트 변경
-    setProjects(prev => prev.map(p => ({ ...p, active: p.id === projectId })));
-    
-    // 선택된 프로젝트의 메시지 불러오기
-    const selectedProjectMessages = projectMessages[projectId] || [];
-    setMessages(selectedProjectMessages);
-  };
-
-  // API URL 가져오기 헬퍼 함수
-  const getApiUrl = () => {
-    // 빌드 시점 REACT_APP_API_URL이 있으면 그대로 사용 (로컬 개발용)
-    if (process.env.REACT_APP_API_URL) {
-      return process.env.REACT_APP_API_URL;
-    }
-
-    // 런타임 window.location 기반 동적 판단 (EC2 프로덕션 등)
-    const origin = window.location.origin;
-
-    // IP 직접 접속: :3001 → :8002 (docker-compose 포트 매핑과 일치)
-    if (origin.includes(':3001')) {
-      return origin.replace(':3001', ':8002');
-    }
-
-    // 도메인 접속: Nginx 리버스 프록시 뒤에 있다고 가정 → origin 그대로
-    return origin;
   };
 
   // 답변 생성 중지 — SSE 연결 종료 + 현재까지 받은 토큰 보존
@@ -220,7 +278,7 @@ const FDAChatbot = () => {
     stopTimer();
     // status(로딩 인디케이터) 제거 + 스트리밍 메시지 완료 마킹
     // 토큰이 안 왔으면 "(답변이 중단되었습니다)" 봇 메시지를 새로 추가
-    setMessages(prev => {
+    updateMessages(answeringRef.current, prev => {
       const cleaned = prev
         .filter(msg => msg.type !== 'status')
         .map(msg => (msg.isStreaming ? { ...msg, isStreaming: false } : msg));
@@ -230,7 +288,7 @@ const FDAChatbot = () => {
         cleaned.push({
           id: Date.now(),
           type: 'bot',
-          content: '(답변이 중단되었습니다)',
+          content: STOPPED_TEXT,
           isStopped: true,
           isStreaming: false,
           timestamp: new Date().toISOString()
@@ -252,19 +310,20 @@ const FDAChatbot = () => {
   }, []);
 
   // SSE를 사용한 스트리밍 메시지 전송
-  const sendMessageSSE = (message, projectId, updatedMessages) => {
+  const sendMessageSSE = (message, projectId) => {
+    const setMessages = (change) => updateMessages(projectId, change);
+
     return new Promise((resolve, reject) => {
       const query = encodeURIComponent(message);
-      const projectParam = projectId ? `&project_id=${projectId}` : '';
       const modelParam = answerModel ? `&model=${encodeURIComponent(answerModel)}` : '';
-      const url = `${getApiUrl()}/api/chat/stream?query=${query}${projectParam}${modelParam}`;
+      const url = `${getApiUrl()}/api/chat/stream?query=${query}&project_id=${projectId}${modelParam}`;
       
       console.log('SSE 연결 시작:', url);
       
       // SSE 사용 표시 (기존 로딩 박스 숨김)
       setIsUsingSSE(true);
       
-      const eventSource = new EventSource(url);
+      const eventSource = new EventSource(url, { withCredentials: true });
       eventSourceRef.current = eventSource;  // 외부에서 중지 가능하도록 ref 저장
       
       // 상태 메시지를 저장할 임시 변수
@@ -369,7 +428,7 @@ const FDAChatbot = () => {
             cfr_references: data.cfr_references || [],
             sources: data.sources || [],
             citations: data.citations || [],
-            model: modelChoices.length > 1 ? data.model : null,
+            model: data.model,
             isStreaming: false,
             timestamp: new Date().toISOString()
           };
@@ -435,7 +494,7 @@ const FDAChatbot = () => {
                 ? { 
                     ...msg, 
                     type: 'bot', 
-                    content: '죄송합니다. 처리 중 오류가 발생했습니다. 다시 시도해주세요.',
+                    content: ERROR_TEXT,
                     error: true
                   }
                 : msg
@@ -461,31 +520,12 @@ const FDAChatbot = () => {
   // 기존 API 호출 함수 (폴백용)
   const callChatAPI = async (message, projectId) => {
     try {
-      const apiUrl = `${getApiUrl()}/api/chat`;
-      console.log('API URL:', apiUrl); // 디버깅용
-
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          message: message,
-          project_id: projectId,
-          language: 'ko',
-          model: answerModel
-        }),
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({ detail: 'Unknown server error' }));
-        throw new Error(`HTTP error! status: ${response.status}, message: ${errorData.detail}`);
-      }
-
-      const data = await response.json();
-      console.log('API Response:', data); // 디버깅용 - API 응답 전체 로그
-      console.log('Citations:', data.citations); // 디버깅용 - citations만 로그
-      return data;
+      return await callApi('/api/chat', postJson('POST', {
+        message,
+        project_id: projectId,
+        language: 'ko',
+        model: answerModel
+      }));
     } catch (error) {
       console.error('API 호출 오류:', error);
       return {
@@ -499,7 +539,7 @@ const FDAChatbot = () => {
 
   const sendMessage = async (overrideMessage) => {
     const message = (typeof overrideMessage === 'string' ? overrideMessage : inputMessage).trim();
-    if (!message) return;
+    if (!message || isGenerating) return;
 
     // 오프라인 상태 체크
     if (!isOnline) {
@@ -507,65 +547,35 @@ const FDAChatbot = () => {
       return;
     }
 
-    // 프로젝트가 없으면 자동으로 생성
-    let activeProject = currentProject;
-    if (!activeProject) {
-      const now = new Date();
-      const timeString = now.toLocaleTimeString('ko-KR', { 
-        hour: '2-digit', 
-        minute: '2-digit',
-        hour12: false 
-      });
-      const projectName = `FDA 수출 문의 ${timeString}`;
-      const newProjectId = Date.now();
-      const newProject = {
-        id: newProjectId,
-        name: projectName,
-        active: true,
-        progress: 0
-      };
-      
-      setProjects([newProject]);
-      setProjectMessages(prev => ({
-        ...prev,
-        [newProjectId]: []
-      }));
-      activeProject = newProject;
+    setIsGenerating(true);
+
+    // 프로젝트가 없으면 질문을 이름으로 해서 만든다
+    let project = currentProject;
+    try {
+      if (!project) {
+        project = await addProject(message.slice(0, 40));
+      }
+      await loadingRef.current;
+    } catch (error) {
+      console.error('프로젝트 저장 오류:', error);
+      alert('서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      setIsGenerating(false);
+      return;
     }
 
-    const newUserMessage = {
-      id: Date.now(),
-      type: 'user',
-      content: message
-    };
+    updateMessages(project.id, prev => [...prev, { id: Date.now(), type: 'user', content: message }]);
+    answeringRef.current = project.id;
 
-    const updatedMessages = [...messages, newUserMessage];
-    setMessages(updatedMessages);
-    
-    // 현재 프로젝트의 메시지도 업데이트
-    setProjectMessages(prev => ({
-      ...prev,
-      [activeProject.id]: updatedMessages
-    }));
-    
     setInputMessage('');
-    setIsGenerating(true);
     // 타이머 시작
     startTimer();
 
     try {
       // SSE를 사용한 스트리밍 호출
-      await sendMessageSSE(message, activeProject.id, updatedMessages);
-      
-      // 타이머 정지
-      stopTimer();
+      await sendMessageSSE(message, project.id);
       
       // 최종 메시지는 sendMessageSSE 내부에서 이미 처리됨
-      // 프로젝트 메시지 동기화
-      setProjectMessages(prev => ({
-        ...prev,
-        [activeProject.id]: messages
-      }));
+      stopTimer();
       
     } catch (error) {
       stopTimer();
@@ -576,7 +586,7 @@ const FDAChatbot = () => {
       console.log('SSE 실패, 기존 API로 폴백 시도...');
       
       try {
-        const apiResponse = await callChatAPI(message, activeProject.id);
+        const apiResponse = await callChatAPI(message, project.id);
         
         const botMessage = {
           id: Date.now() + 1,
@@ -586,20 +596,14 @@ const FDAChatbot = () => {
           cfr_references: apiResponse.cfr_references || [],
           sources: apiResponse.sources || [],
           citations: apiResponse.citations || [],
-          model: modelChoices.length > 1 ? apiResponse.model : null,
+          model: apiResponse.model,
           responseTime: apiResponse.responseTime || elapsedTime,
           agentResponseTime: apiResponse.agentResponseTime,
           timestamp: apiResponse.timestamp
         };
         
-        const finalMessages = [...updatedMessages, botMessage];
-        setMessages(finalMessages);
-        
-        // 프로젝트 메시지도 업데이트
-        setProjectMessages(prev => ({
-          ...prev,
-          [activeProject.id]: finalMessages
-        }));
+        // SSE가 남긴 오류 메시지나 쓰다 만 답변을 이 답변으로 바꾼다
+        updateMessages(project.id, prev => [...prev.filter(msg => !msg.error && !msg.isStreaming), botMessage]);
         
       } catch (fallbackError) {
         console.error('폴백 API도 실패:', fallbackError);
@@ -613,14 +617,7 @@ const FDAChatbot = () => {
           citations: [],
           responseTime: elapsedTime
         };
-        const finalMessages = [...updatedMessages, errorMessage];
-        setMessages(finalMessages);
-        
-        // 프로젝트 메시지도 업데이트
-        setProjectMessages(prev => ({
-          ...prev,
-          [activeProject.id]: finalMessages
-        }));
+        updateMessages(project.id, prev => [...prev.filter(msg => !msg.error && !msg.isStreaming), errorMessage]);
       }
     } finally {
       setIsGenerating(false);
@@ -644,20 +641,14 @@ const FDAChatbot = () => {
   };
 
   const resetConversation = async () => {
-    if (window.confirm('현재 대화를 초기화하시겠습니까?')) {
-      try {
-        await fetch(`${process.env.REACT_APP_API_URL}/api/project/${currentProject.id}/reset`, {
-          method: 'POST',
-        });
-        setMessages([]);
-        // 프로젝트 메시지도 초기화
-        setProjectMessages(prev => ({
-          ...prev,
-          [currentProject.id]: []
-        }));
-      } catch (error) {
-        console.error('대화 초기화 API 호출 오류:', error);
-      }
+    if (!window.confirm(`현재 대화를 초기화하시겠습니까?\n${DELETE_WARNING}`)) return;
+    if (answeringRef.current === currentId && eventSourceRef.current) stopGeneration();
+    try {
+      await callApi(`/api/project/${currentId}/reset`, { method: 'POST' });
+      updateMessages(currentId, () => []);
+    } catch (error) {
+      console.error('대화 초기화 API 호출 오류:', error);
+      alert('대화를 지우지 못했습니다. 잠시 후 다시 시도해 주세요.');
     }
   };
 
@@ -669,14 +660,7 @@ const FDAChatbot = () => {
         content: `📎 파일 업로드됨: ${file.name}`,
         isFile: true
       };
-      const updatedMessages = [...messages, uploadMessage];
-      setMessages(updatedMessages);
-      
-      // 프로젝트 메시지도 업데이트
-      setProjectMessages(prev => ({
-        ...prev,
-        [currentProject.id]: updatedMessages
-      }));
+      updateMessages(currentId, prev => [...prev, uploadMessage]);
 
       setTimeout(() => {
         const analysisMessage = {
@@ -691,14 +675,7 @@ const FDAChatbot = () => {
           ],
           citations: []  // ← 이 줄 추가!
         };
-        const finalMessages = [...updatedMessages, analysisMessage];
-        setMessages(finalMessages);
-        
-        // 프로젝트 메시지도 업데이트
-        setProjectMessages(prev => ({
-          ...prev,
-          [currentProject.id]: finalMessages
-        }));
+        updateMessages(currentId, prev => [...prev, analysisMessage]);
       }, 1500);
     });
   };
@@ -836,15 +813,7 @@ const FDAChatbot = () => {
                 <div className="flex items-center gap-2">
                   <h1 className="text-lg lg:text-xl font-semibold text-gray-800">{currentProject.name}</h1>
                   <button
-                    onClick={() => {
-                      const newName = prompt('프로젝트 이름을 변경하세요:', currentProject.name);
-                      if (newName && newName.trim()) {
-                        console.log('프로젝트 이름 변경:', currentProject.name, '->', newName.trim());
-                        setProjects(prev => prev.map(p =>
-                          p.id === currentProject.id ? { ...p, name: newName.trim() } : p
-                        ));
-                      }
-                    }}
+                    onClick={() => renameProject(currentProject)}
                     className="text-gray-400 hover:text-gray-600 text-sm px-2 py-1 rounded hover:bg-gray-100 transition-colors"
                     title="프로젝트 이름 변경"
                   >
@@ -880,6 +849,7 @@ const FDAChatbot = () => {
         <div ref={chatAreaRef} className="flex-1 p-0 overflow-y-auto">
           <MessageList
             messages={messages}
+            showModel={modelChoices.length > 1}
             isTyping={isGenerating}
             isUsingSSE={isUsingSSE}
             elapsedTime={elapsedTime}
@@ -910,47 +880,29 @@ const FDAChatbot = () => {
   };
 
   const deleteProject = async (projectId) => {
-    if (projects.length <= 1) {
-      // 마지막 프로젝트를 삭제하면 프로젝트가 없는 상태로 변경
-      setProjects([]);
-      setMessages([]);
+    if (!window.confirm(`정말 이 프로젝트를 삭제하시겠습니까?\n${DELETE_WARNING}`)) return;
+    if (answeringRef.current === projectId && eventSourceRef.current) stopGeneration();
+    try {
+      await callApi(`/api/project/${projectId}`, { method: 'DELETE' });
+    } catch (error) {
+      console.error('프로젝트 삭제 API 호출 오류:', error);
+      alert('프로젝트를 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.');
       return;
     }
-    
-    if (window.confirm('정말 이 프로젝트를 삭제하시겠습니까?')) {
-      try {
-        await fetch(`${process.env.REACT_APP_API_URL}/api/project/${projectId}`, {
-          method: 'DELETE',
-        });
-      } catch (error) {
-        console.error('프로젝트 삭제 API 호출 오류:', error);
+
+    const remaining = projects.filter(p => p.id !== projectId);
+    setProjects(prev => prev.filter(p => p.id !== projectId));
+    setProjectMessages(({ [projectId]: deleted, ...rest }) => rest);
+
+    // 보던 프로젝트를 지웠으면 맨 위 프로젝트를 연다
+    if (projectId === currentId) {
+      if (remaining.length > 0) {
+        selectProject(remaining[0].id);
+      } else {
+        activateProject(null);
       }
-      
-      const deletingActiveProject = projects.find(p => p.id === projectId)?.active;
-      
-      // 프로젝트 메시지도 함께 삭제
-      setProjectMessages(prev => {
-        const newMessages = { ...prev };
-        delete newMessages[projectId];
-        return newMessages;
-      });
-      
-      setProjects(prev => {
-        const remaining = prev.filter(p => p.id !== projectId);
-        
-        if (deletingActiveProject && remaining.length > 0) {
-          remaining[0].active = true;
-          // 첫 번째 남은 프로젝트의 메시지 불러오기
-          const firstProjectMessages = projectMessages[remaining[0].id] || [];
-          setMessages(firstProjectMessages);
-        }
-        
-        return remaining;
-      });
     }
   };
-
-  
 
   return (
     <div className="flex h-screen bg-gray-100">

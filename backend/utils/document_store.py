@@ -9,14 +9,14 @@
 - 키워드 검색은 시작할 때 글을 읽어 메모리에서 계산한다(utils/bm25.py)
 """
 import json
-import os
 from itertools import islice
 from typing import Dict, Iterable, List, Tuple
 
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine, make_url
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
 
 from utils.bm25 import Bm25Index
+from utils.database import connect
 from utils.embeddings import embed_model
 
 SCHEMA = """
@@ -45,14 +45,6 @@ WHERE v.model = :model AND d.collection = :collection
 ORDER BY v.embedding <=> CAST(:vector AS vector), d.id
 LIMIT :limit
 """)
-
-
-def connect() -> Engine:
-    url = (os.getenv("DATABASE_URL") or "").strip()
-    if not url:
-        raise ValueError("backend/.env에 DATABASE_URL이 필요합니다. 예) postgresql://사용자:비밀번호@주소:5432/DB이름")
-    # 끊긴 연결은 쓰기 전에 확인해 다시 맺는다
-    return create_engine(make_url(url).set(drivername="postgresql+psycopg"), pool_size=10, pool_pre_ping=True)
 
 
 def to_vector(values: Iterable[float]) -> str:

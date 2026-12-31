@@ -10,7 +10,7 @@ import TermTooltip from './TermTooltip';
 import CitationLink from './CitationLink';
 import CitationsList from './CitationsList';
 
-const MessageList = ({ messages, isTyping, isUsingSSE, elapsedTime, onGenerateChecklist, onDownloadReport, setInputMessage, sendMessage }) => {
+const MessageList = ({ messages, showModel, isTyping, isUsingSSE, elapsedTime, onGenerateChecklist, onDownloadReport, setInputMessage, sendMessage }) => {
   
   const formatTime = (ms) => {
     if (!ms) return '';
@@ -46,8 +46,11 @@ const MessageList = ({ messages, isTyping, isUsingSSE, elapsedTime, onGenerateCh
   const parseMarkdown = (text) => {
     if (!text) return text;
     
+    // 질문과 답변에 든 꺾쇠괄호가 HTML로 실행되지 않게 글자로 바꾼다
+    const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    
     // 굵은 글씨 처리: **텍스트** -> <strong>텍스트</strong>
-    let processedText = text.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+    let processedText = escaped.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
     
     // 기울임 처리: *텍스트* -> <em>텍스트</em>
     processedText = processedText.replace(/\*(.*?)\*/g, '<em>$1</em>');
@@ -170,7 +173,7 @@ const MessageList = ({ messages, isTyping, isUsingSSE, elapsedTime, onGenerateCh
             )}
 
             {/* 두 모델을 비교할 수 있게 누가 썼는지 표시 */}
-            {message.type === 'bot' && message.model && (
+            {message.type === 'bot' && showModel && message.model && (
               <div className="mt-3 text-xs text-gray-400">답변 모델: {message.model}</div>
             )}
 

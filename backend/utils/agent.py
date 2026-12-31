@@ -36,6 +36,9 @@ logging.getLogger("llama_index.core.indices").setLevel(logging.WARNING)  # Llama
 logging.getLogger("sse_starlette").setLevel(logging.WARNING)  # SSE 디버그 로그 제거
 
 class FDAAgent:
+    """질문 하나에 답한다. 질문마다 새로 만들고, 앞 대화는 load_history로 불러온다"""
+    decomposition_cache = {}  # 제품 분해 결과. 제품에만 달려 있어 모든 대화가 함께 쓴다
+
     def __init__(self):
         # LlamaIndex 전역 설정 (rag_engine과 동일하게 설정)
         Settings.llm = create_llm("HELPER", max_tokens=2000)
@@ -47,9 +50,6 @@ class FDAAgent:
 
         # 멀티턴 대화를 위한 메모리 추가
         self.memory = ConversationMemory()
-
-        # 제품 분해 캐시 추가
-        self.decomposition_cache = {}
 
         # 🆕 검색 결과 캐시 추가 (후속 질문 지원)
         self.search_results_cache = []  # 최근 검색 결과 저장
@@ -1293,17 +1293,23 @@ Agent가 추가 수집한 정보:
                         used_tools.append(tool_name)
         return used_tools
     
-    def reset_conversation(self):
-        """대화 히스토리 초기화"""
-        self.memory.clear_history()
-        # 🆕 검색 결과 캐시도 초기화
-        self.search_results_cache = []
-        # AgentWorkflow는 run()마다 새 컨텍스트를 생성하므로 별도 리셋 불필요
+    def load_history(self, turns: List[Dict]):
+        """저장된 질문과 답변을 불러와 이어지는 질문에 답할 수 있게 한다"""
+        for turn in turns:
+            self.memory.add_message("user", turn["question"])
+            self.memory.add_message("assistant", turn["answer"])
+        if turns:
+            self.search_results_cache = [{
+                'query': turns[-1]["question"],
+                'results': [{**s, 'text': s['content']} for s in turns[-1]["sources"]],
+                'timestamp': time.time()
+            }]
 
-    async def chat_stream(self, query: str, model: str = None):
+    def chat_stream(self, query: str, model: str = None):
         """
         SSE 스트리밍 방식으로 중간 상태와 최종 답변을 생성합니다.
         각 처리 단계마다 이벤트를 yield하여 실시간 피드백을 제공합니다.
+        모델과 검색을 기다리는 동안 멈춰 있으므로 서버에서는 별도 스레드에서 돌린다.
         """
         try:
             # 시작 이벤트
@@ -1421,7 +1427,6 @@ Agent가 추가 수집한 정보:
                 full_text = ""
                 for delta, full_text in self._stream_response(prepared["prompt"], model):
                     yield {"type": "token", "data": {"chunk": delta}}
-                    await asyncio.sleep(0)  # 이벤트 루프에 제어 반환 → SSE flush
 
                 print(f"✅ 최종 답변 생성 완료! (스트리밍)")
                 print(f"  - 답변 길이: {len(full_text)}자")
@@ -1491,8 +1496,7 @@ Agent가 추가 수집한 정보:
                 print("="*80)
                 
                 try:
-                    handler = self.agent.run(user_msg=full_query)
-                    collected_info = str(await handler)
+                    collected_info = self._run_agent(full_query)
 
                     print("="*80)
                     print("✅ ReAct Agent 실행 완료")
@@ -1542,7 +1546,6 @@ Agent가 추가 수집한 정보:
                 full_text = ""
                 for delta, full_text in self._stream_response(prepared["prompt"], model):
                     yield {"type": "token", "data": {"chunk": delta}}
-                    await asyncio.sleep(0)  # 이벤트 루프에 제어 반환 → SSE flush
 
                 print(f"✅ 최종 답변 생성 완료! (스트리밍)")
                 print(f"  - 답변 길이: {len(full_text)}자")

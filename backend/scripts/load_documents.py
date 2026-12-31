@@ -21,7 +21,8 @@ from dotenv import load_dotenv
 BACKEND = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND))
 from scripts.chunk_data import chunk_all
-from utils.document_store import connect, replace_documents, save_vectors, texts_without_vector
+from utils.database import connect
+from utils.document_store import replace_documents, save_vectors, texts_without_vector
 from utils.embeddings import embed_model, embed_texts
 
 # 컬렉션마다 쓰는 파일과, 검색용 조각으로 나눌지 여부

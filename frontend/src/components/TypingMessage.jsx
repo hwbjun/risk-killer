@@ -44,8 +44,11 @@ const TypingMessage = ({ message, speed = 15, citations }) => {
   const parseMarkdown = (text) => {
     if (!text) return text;
     
+    // 질문과 답변에 든 꺾쇠괄호가 HTML로 실행되지 않게 글자로 바꾼다
+    const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    
     // 굵은 글씨 처리: **텍스트** -> <strong>텍스트</strong>
-    let processedText = text.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+    let processedText = escaped.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
     
     // 기울임 처리: *텍스트* -> <em>텍스트</em>
     processedText = processedText.replace(/\*(.*?)\*/g, '<em>$1</em>');

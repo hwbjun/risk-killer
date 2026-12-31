@@ -1,16 +1,20 @@
 # main.py
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.concurrency import iterate_in_threadpool, run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Dict, Optional, List
 import os
+import re
+import secrets
 from dotenv import load_dotenv
 import logging
 import json
 import asyncio
 
 from utils.agent import FDAAgent
-from utils.models import answer_choices
+from utils.conversations import ConversationStore
+from utils.models import answer_choices, model_label, model_name
 import time
 from datetime import datetime
 from utils.orchestrator import initialize_global_services
@@ -33,16 +37,46 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# [기존 유지] 기본 FDA Agent (fallback용)
+# 검색 DB와 모델 설정이 맞는지 시작할 때 확인한다
 try:
-    fda_agent = FDAAgent()
+    FDAAgent()
+    conversations = ConversationStore()
     logger.info("FDA ReAct Agent initialized successfully.")
 except Exception as e:
     logger.error(f"Failed to initialize FDA Agent: {e}")
-    fda_agent = None
+    conversations = None
 
-# [추가] 프로젝트별 에이전트 딕셔너리
-project_agents: Dict[int, FDAAgent] = {}
+VISITOR_COOKIE = "risk_killer_visitor"
+
+def visitor(request: Request, response: Response) -> str:
+    """
+    브라우저마다 추측할 수 없는 값을 하나 준다. 로그인이 없는 동안 대화의 주인을 이 값으로 정한다.
+    
+    쓸 때마다 1년씩 늘어난다. 쿠키를 지우면 저장된 대화를 다시 볼 수 없다.
+    """
+    value = request.cookies.get(VISITOR_COOKIE, "")
+    if not re.fullmatch(r"[\w-]{43}", value, re.ASCII):
+        value = secrets.token_urlsafe(32)
+    https = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
+    response.set_cookie(VISITOR_COOKIE, value, max_age=365 * 24 * 3600, httponly=True, samesite="lax", secure=https)
+    return value
+
+def _begin(owner: str, project_id: Optional[int], question: str, model: Optional[str]):
+    """앞 대화를 불러온 에이전트와 저장한 질문의 번호. project_id가 없으면 저장하지 않는다"""
+    agent = FDAAgent()
+    if project_id is None:
+        return agent, None
+    agent.load_history(conversations.history(owner, project_id))
+    return agent, conversations.start(owner, project_id, question, model_label(model or model_name("ANSWER")))
+
+def _finish(turn_id: Optional[int], status: str, answer: str = "", sources: Optional[List[Dict]] = None):
+    """답변을 저장한다. 저장에 실패해도 이미 만든 답변은 보여 준다"""
+    if turn_id is None:
+        return
+    try:
+        conversations.finish(turn_id, status, answer, sources)
+    except Exception as e:
+        logger.error(f"답변 저장 실패: {e}")
 
 class ChatRequest(BaseModel):
     message: str
@@ -106,29 +140,18 @@ def _extract_citations(text: str) -> Dict[str, List]:
 
 
 @app.post("/api/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+def chat(request: ChatRequest, owner: str = Depends(visitor)):
     # 요청 시작 시간
     request_start_time = time.time()
 
-    if not fda_agent:
+    if not conversations:
         raise HTTPException(status_code=500, detail="Agent is not available.")
     _check_model(request.model)
+    turn_id = None
     
     try:
-        project_id = request.project_id
-        
-        # 프로젝트 ID가 있으면 프로젝트별 에이전트 사용, 없으면 기본 에이전트 사용
-        if project_id:
-            if project_id not in project_agents:
-                project_agents[project_id] = FDAAgent()
-                logger.info(f"새 프로젝트 에이전트 생성: {project_id}")
-            
-            agent = project_agents[project_id]
-            logger.info(f"프로젝트 {project_id}에서 질문 처리: {request.message}")
-        else:
-            # 기존 방식: 전역 에이전트 사용 (하위 호환성)
-            agent = fda_agent
-            logger.info(f"기본 에이전트로 질문 처리: {request.message}")
+        logger.info(f"프로젝트 {request.project_id}에서 질문 처리: {request.message}")
+        agent, turn_id = _begin(owner, request.project_id, request.message, request.model)
         
         # 에이전트 실행 시간 측정
         agent_start_time = time.time()
@@ -143,9 +166,7 @@ async def chat(request: ChatRequest):
         cfr_references = agent_response.get("cfr_references", []) if isinstance(agent_response, dict) else []
         sources = agent_response.get("sources", []) if isinstance(agent_response, dict) else []
         
-        # 🆕 대화 히스토리를 메모리에 저장 (후속 질문 처리를 위함)
-        agent.memory.add_message(role="user", content=request.message)
-        agent.memory.add_message(role="assistant", content=content)
+        _finish(turn_id, "done", content, agent_response.get("citations", []))
         
         # Fallback simple extractor if missing
         if not cfr_references:
@@ -173,6 +194,7 @@ async def chat(request: ChatRequest):
         # 에러 발생 시에도 시간 기록
         error_response_time = (time.time() - request_start_time) * 1000
         logger.warning(f"Handled error in agent: {e}")
+        _finish(turn_id, "error")
         return ChatResponse(
             content=str(e),
             responseTime=error_response_time,
@@ -182,6 +204,7 @@ async def chat(request: ChatRequest):
     except Exception as e:
         error_response_time = (time.time() - request_start_time) * 1000
         logger.error(f"Error processing agent chat request: {e}", exc_info=True)
+        _finish(turn_id, "error")
         
         # 사용자 친화적 에러 메시지
         error_message = "죄송합니다. 요청 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요."
@@ -191,58 +214,69 @@ async def chat(request: ChatRequest):
             timestamp=datetime.now().isoformat(),
         )
 
+class ProjectName(BaseModel):
+    name: str
+
+@app.get("/api/projects")
+def list_projects(owner: str = Depends(visitor)):
+    """이 브라우저에서 만든 프로젝트 목록"""
+    return conversations.list(owner)
+
+@app.put("/api/project/{project_id}")
+def save_project(project_id: int, project: ProjectName, owner: str = Depends(visitor)):
+    """프로젝트를 만들거나 이름을 바꾼다"""
+    name = project.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="프로젝트 이름이 비어 있습니다.")
+    conversations.save_name(owner, project_id, name)
+    return {"message": "저장했습니다."}
+
+@app.get("/api/project/{project_id}/messages")
+def project_messages(project_id: int, owner: str = Depends(visitor)):
+    """저장된 질문과 답변"""
+    return conversations.turns(owner, project_id)
+
 @app.delete("/api/project/{project_id}")
-async def delete_project(project_id: int):
-    """프로젝트 삭제 시 해당 에이전트도 제거"""
-    if project_id in project_agents:
-        del project_agents[project_id]
-        logger.info(f"프로젝트 {project_id} 에이전트 삭제 완료")
+def delete_project(project_id: int, owner: str = Depends(visitor)):
+    """프로젝트와 답변 기록을 모두 지운다"""
+    conversations.delete(owner, project_id)
     return {"message": "프로젝트가 삭제되었습니다."}
 
 @app.post("/api/project/{project_id}/reset")
-async def reset_project_conversation(project_id: int):
-    """특정 프로젝트의 대화 히스토리 초기화"""
-    if project_id in project_agents:
-        project_agents[project_id].reset_conversation()
-        logger.info(f"프로젝트 {project_id} 대화 히스토리 초기화 완료")
-        return {"message": "대화 히스토리가 초기화되었습니다."}
-    else:
-        # 해당 프로젝트가 없으면 새로 생성
-        project_agents[project_id] = FDAAgent()
-        logger.info(f"프로젝트 {project_id} 새 에이전트 생성")
-        return {"message": "새로운 대화가 시작되었습니다."}
+def reset_project_conversation(project_id: int, owner: str = Depends(visitor)):
+    """프로젝트는 남기고 질문과 답변 기록만 지운다"""
+    conversations.clear(owner, project_id)
+    return {"message": "대화 히스토리가 초기화되었습니다."}
 
 @app.get("/api/chat/stream")
-async def chat_stream(query: str, project_id: Optional[int] = None, model: Optional[str] = None):
+async def chat_stream(response: Response, query: str, project_id: Optional[int] = None, model: Optional[str] = None,
+                      owner: str = Depends(visitor)):
     """SSE를 사용한 스트리밍 채팅 엔드포인트"""
-    if not fda_agent:
+    if not conversations:
         raise HTTPException(status_code=500, detail="Agent is not available.")
     _check_model(model)
     
     logger.info(f"SSE 스트리밍 요청: query='{query}', project_id={project_id}")
     
-    # 프로젝트별 에이전트 선택
-    if project_id:
-        if project_id not in project_agents:
-            project_agents[project_id] = FDAAgent()
-            logger.info(f"새 프로젝트 에이전트 생성: {project_id}")
-        agent = project_agents[project_id]
-    else:
-        agent = fda_agent
-    
     async def event_generator():
         """SSE 이벤트를 생성하는 비동기 제너레이터"""
-        final_response_content = None  # 최종 답변 저장용
+        turn_id, status, answer = None, "stopped", ""
         
         try:
-            # Agent의 chat_stream 메서드를 호출
-            async for event in agent.chat_stream(query, model=model):
+            # 모델과 검색을 기다리는 동안 다른 사람의 요청도 받도록 별도 스레드에서 돌린다
+            agent, turn_id = await run_in_threadpool(_begin, owner, project_id, query, model)
+            async for event in iterate_in_threadpool(agent.chat_stream(query, model=model)):
                 event_type = event.get("type", "message")
                 event_data = event.get("data", {})
                 
-                # 최종 답변 저장 (result 이벤트에서)
-                if event_type == "result":
-                    final_response_content = event_data.get("content", "")
+                if event_type == "token":
+                    answer += event_data["chunk"]
+                elif event_type == "result":
+                    # 화면은 result를 받으면 연결을 끊으므로 보내기 전에 저장한다
+                    await run_in_threadpool(_finish, turn_id, "done", event_data["content"], event_data["citations"])
+                    turn_id = None
+                elif event_type == "error":
+                    status = "error"
                 
                 # SSE 형식으로 전송
                 yield {
@@ -253,23 +287,21 @@ async def chat_stream(query: str, project_id: Optional[int] = None, model: Optio
                 # token 이벤트는 지연 없이 즉시 전송, 나머지는 안정성을 위해 소폭 지연
                 if event_type != "token":
                     await asyncio.sleep(0.01)
-            
-            # 대화 히스토리를 메모리에 저장 (후속 질문 처리를 위함)
-            if final_response_content:
-                agent.memory.add_message(role="user", content=query)
-                agent.memory.add_message(role="assistant", content=final_response_content)
-                logger.info(f"프로젝트 {project_id}: 메모리에 대화 저장 완료")
                 
         except Exception as e:
             logger.error(f"SSE 스트리밍 오류: {e}", exc_info=True)
+            status = "error"
             yield {
                 "event": "error",
                 "data": json.dumps({
                     "message": f"처리 중 오류가 발생했습니다: {str(e)}"
                 }, ensure_ascii=False)
             }
+        finally:
+            # 사용자가 답변을 멈추거나 화면을 닫으면 그때까지 쓴 글을 남긴다
+            _finish(turn_id, status, answer)
     
-    return EventSourceResponse(event_generator())
+    return EventSourceResponse(event_generator(), headers=dict(response.headers))  # visitor가 정한 쿠키를 함께 보낸다
 
 if __name__ == "__main__":
     import uvicorn
