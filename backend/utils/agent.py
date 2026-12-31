@@ -259,7 +259,7 @@ Always translate Korean to English before searching.
 
     def _is_food_export_question_llm(self, query: str) -> bool:
         """
-        빠르고 저렴한 LLM(gpt-4o-mini)을 사용하여 사용자의 질문이
+        자료 분류용 모델(ROUTER_MODEL)을 사용하여 사용자의 질문이
         '특정 식품의 수출 규제'에 대한 것인지 분류하는 필터 함수.
         """
         try:
@@ -521,12 +521,36 @@ Return only a JSON list of the alert numbers, or [] if none."""
         print(f"🚫 Import Alert {len(alerts)}개 중 관련 있는 경보: {sorted(related & alerts.keys())}")
         return [r for r in results if alert_number(r) is None or alert_number(r) in related]
 
-    def _select_product_sources(self, query: str, decomposition: dict, results: List[Dict]) -> List[Dict]:
+    # 라벨 전반을 물으면 따로 찾는 글. 함께 찾으면 다른 라벨 규정에 밀려 빠질 때가 있다
+    LABEL_RULES = (
+        ('guidance', 'Country of origin marking on the label of imported food'),
+        ('ecfr', 'Declaration of net quantity of contents on food label principal display panel'),  # 21 CFR 101.7
+        ('ecfr', 'Food; name and place of business of manufacturer, packer, or distributor'),  # 21 CFR 101.5
+    )
+
+    @staticmethod
+    def _asks_whole_label(search_query: str) -> bool:
+        """
+        라벨 전반을 묻는 질문인지 검색 문장에 나온 라벨 항목의 수로 본다.
+        
+        전반을 물으면 5가지 이상, 한 항목만 물으면 3가지 이하가 나온다.
+        """
+        items = ('identity', 'net (quantity|weight|content)', 'ingredient', 'nutrition', 'allergen',
+                 'manufacturer|packer|distributor|place of business')
+        return sum(bool(re.search(item, search_query, re.IGNORECASE)) for item in items) >= 4
+
+    def _find_best(self, collection: str, query: str, decomposition: dict) -> List[Dict]:
+        """collection에서 query에 가장 맞는 글 하나"""
+        found = self.orchestrator.parallel_search(query=query, collections=[collection], decomposition=decomposition)
+        return self.orchestrator.merge_and_rank(found)[:1]
+
+    def _select_product_sources(self, query: str, search_query: str, decomposition: dict, results: List[Dict]) -> List[Dict]:
         """
         제품 질문의 검색 결과를 인용할 순서로 정리한다. 답변에는 상위 8개만 쓰인다.
         
         제품 답변은 질문이 무엇이든 Import Alert와 알레르기 표시를 함께 다루므로
         관련 경보(최대 2개)와 알레르기 표시 방법(1개)은 8개 안에 들게 한다.
+        라벨 전반을 물으면 원산지, 순내용량, 업체명 규정(1개씩)도 넣는다.
         """
         results = self._drop_unrelated_alerts(query, results)
         required = [r for r in results if r['collection'] == 'dwpe'][:2]
@@ -534,13 +558,17 @@ Return only a JSON list of the alert numbers, or [] if none."""
         allergens = decomposition.get('allergens')
         if allergens:
             # 생선·갑각류·견과류는 종류까지 적어야 하므로 그 규칙이 나오도록 검색한다
-            found = self.orchestrator.parallel_search(
-                query=f"Declaring {', '.join(allergens)} as a major food allergen on a food label: name of the food source, "
-                      "specific type of tree nut, species of fish or Crustacean shellfish",
-                collections=['guidance'],
-                decomposition=decomposition
+            required += self._find_best(
+                'guidance',
+                f"Declaring {', '.join(allergens)} as a major food allergen on a food label: name of the food source, "
+                "specific type of tree nut, species of fish or Crustacean shellfish",
+                decomposition
             )
-            required += self.orchestrator.merge_and_rank(found)[:1]
+        label_rules = []
+        if self._asks_whole_label(search_query):
+            for collection, rule in self.LABEL_RULES:
+                label_rules += self._find_best(collection, rule, decomposition)
+        required += label_rules
         
         # guidance에는 본문이 똑같은 문서가 많아 한 번만 남긴다
         seen = {r['text'] for r in required}
@@ -549,6 +577,9 @@ Return only a JSON list of the alert numbers, or [] if none."""
             if r['text'] not in seen:
                 seen.add(r['text'])
                 others.append(r)
+        # 따로 찾은 규정의 나머지 조각은 뒤로 보내 다른 항목의 규정에 자리를 준다
+        rule_urls = {r['url'] for r in label_rules if r.get('url')}
+        others.sort(key=lambda r: r.get('url') in rule_urls)
         
         slots = 8 - len(required)
         top = sorted(others[:slots] + required, key=lambda r: r['score'], reverse=True)
@@ -830,7 +861,7 @@ Use the most relevant collections based on the product characteristics above.
             
             ranked_results = orchestrator.merge_and_rank(parallel_results)
             if decomposition:
-                ranked_results = self._select_product_sources(query, decomposition, ranked_results)
+                ranked_results = self._select_product_sources(query, search_query, decomposition, ranked_results)
             print(f"⚡ 병렬 검색 완료: {parallel_results['search_time']:.2f}초, {len(ranked_results)}개 결과")
             
             # 🆕 검색 결과 캐싱
@@ -1370,7 +1401,7 @@ Agent가 추가 수집한 정보:
             
             ranked_results = orchestrator.merge_and_rank(parallel_results)
             if decomposition:
-                ranked_results = self._select_product_sources(query, decomposition, ranked_results)
+                ranked_results = self._select_product_sources(query, search_query, decomposition, ranked_results)
             print(f"⚡ 병렬 검색 완료: {parallel_results['search_time']:.2f}초, {len(ranked_results)}개 결과")
             
             # 🆕 검색 결과 캐싱
