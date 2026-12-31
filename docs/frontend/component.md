@@ -10,7 +10,6 @@
 - **주요 상태**: 
   - `projects`: 프로젝트 목록
   - `projectMessages`: 프로젝트별 메시지 저장 객체
-  - `messages`: 현재 화면에 표시되는 메시지
   - `inputMessage`: 입력창 텍스트
   - `isGenerating`: AI 응답 생성 중 상태
   - `elapsedTime`: 응답 생성 경과 시간

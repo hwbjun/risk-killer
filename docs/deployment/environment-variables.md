@@ -10,9 +10,14 @@
 # OpenAI API
 OPENAI_API_KEY=your_openai_api_key_here
 
-# Qdrant Cloud
-QDRANT_URL=https://your-cluster.cloud.qdrant.io:6333
-QDRANT_API_KEY=your_qdrant_api_key_here
+# 규정 자료 DB (PostgreSQL + pgvector)
+# Docker Compose로 띄울 때는 이 줄 대신 저장소 폴더의 .env에 POSTGRES_PASSWORD(영문과 숫자)를 적는다
+DATABASE_URL=postgresql://user:password@localhost:5432/risk_killer
+
+# 임베딩 모델 (비우면 OpenAI text-embedding-3-small)
+# 바꾼 뒤에는 python scripts/load_documents.py를 실행해 그 모델의 벡터를 만든다
+EMBED_MODEL=
+LOCAL_EMBED_URL=
 
 # 선택사항
 ENVIRONMENT=development
@@ -33,7 +38,7 @@ REACT_APP_API_URL=https://your-backend-domain.com
 ### 개발 환경
 - Backend: http://localhost:8002
 - Frontend: http://localhost:3000
-- Qdrant: Cloud 인스턴스
+- DB: PostgreSQL + pgvector
 
 ### 프로덕션 환경
 - Backend: Docker 컨테이너

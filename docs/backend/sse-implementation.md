@@ -42,50 +42,24 @@ from sse_starlette import EventSourceResponse
 #### SSE 스트리밍 엔드포인트
 ```python
 @app.get("/api/chat/stream")
-async def chat_stream(query: str, project_id: Optional[int] = None):
-    """SSE를 사용한 스트리밍 채팅 엔드포인트"""
-    if not fda_agent:
-        raise HTTPException(status_code=500, detail="Agent is not available.")
-    
-    logger.info(f"SSE 스트리밍 요청: query='{query}', project_id={project_id}")
-    
-    # 프로젝트별 에이전트 선택
-    if project_id:
-        if project_id not in project_agents:
-            project_agents[project_id] = FDAAgent()
-            logger.info(f"새 프로젝트 에이전트 생성: {project_id}")
-        agent = project_agents[project_id]
-    else:
-        agent = fda_agent
-    
+async def chat_stream(response: Response, query: str, project_id: Optional[int] = None, model: Optional[str] = None,
+                      owner: str = Depends(visitor)):
     async def event_generator():
-        """SSE 이벤트를 생성하는 비동기 제너레이터"""
+        turn_id, status, answer = None, "stopped", ""
         try:
-            # Agent의 chat_stream 메서드를 호출
-            async for event in agent.chat_stream(query):
-                event_type = event.get("type", "message")
-                event_data = event.get("data", {})
-                
-                # SSE 형식으로 전송
-                yield {
-                    "event": event_type,
-                    "data": json.dumps(event_data, ensure_ascii=False)
-                }
-                
-                # 작은 지연 추가 (안정성)
-                await asyncio.sleep(0.01)
-                
-        except Exception as e:
-            logger.error(f"SSE 스트리밍 오류: {e}", exc_info=True)
-            yield {
-                "event": "error",
-                "data": json.dumps({
-                    "message": f"처리 중 오류가 발생했습니다: {str(e)}"
-                }, ensure_ascii=False)
-            }
-    
-    return EventSourceResponse(event_generator())
+            # 모델과 검색을 기다리는 동안 다른 사람의 요청도 받도록 별도 스레드에서 돌린다
+            agent, turn_id = await run_in_threadpool(_begin, owner, project_id, query, model)
+            async for event in iterate_in_threadpool(agent.chat_stream(query, model=model)):
+                # token: 쓰던 글을 모아 둔다 / result: 보내기 전에 저장한다 / error: 상태를 바꾼다
+                yield {"event": event["type"], "data": json.dumps(event["data"], ensure_ascii=False)}
+        finally:
+            # 사용자가 답변을 멈추거나 화면을 닫으면 그때까지 쓴 글을 남긴다
+            _finish(turn_id, status, answer)
+
+    return EventSourceResponse(event_generator(), headers=dict(response.headers))
 ```
+
+위 코드는 줄인 것이다. 전체는 `backend/main.py`에 있다.
 
 **엔드포인트 URL:**
 - `GET /api/chat/stream?query={질문}&project_id={프로젝트ID}`

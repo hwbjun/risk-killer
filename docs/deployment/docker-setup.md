@@ -14,7 +14,9 @@ PROJECT_FDA_1021/
 │   │   ├── orchestrator.py
 │   │   ├── memory.py
 │   │   ├── collection_strategy.py
-│   │   └── qdrant_client.py
+│   │   ├── document_store.py
+│   │   ├── embeddings.py
+│   │   └── bm25.py
 │   └── evaluation/
 │       ├── evaluator.py
 │       ├── run_evaluation.py
@@ -32,7 +34,12 @@ PROJECT_FDA_1021/
 ```
 
 ## Docker Compose 실행
+저장소 폴더의 `.env`에 `POSTGRES_PASSWORD`(영문과 숫자)와 `OPENAI_API_KEY`를 적는다. 처음 한 번은 규정 자료를 DB에 넣어야 백엔드가 켜진다.
+
 ```bash
+# 처음 한 번: 규정 자료 넣기 (OpenAI 임베딩 요금 약 0.06달러)
+docker-compose run --rm backend python scripts/load_documents.py
+
 # 빌드 및 실행
 docker-compose up --build
 

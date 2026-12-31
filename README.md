@@ -15,12 +15,12 @@
 
 | 항목 | 내용 |
 |------|------|
-| **목적** | FDA 공식 규제 문서 6,363건 기반 AI 질의응답 시스템 |
+| **목적** | FDA 공식 규제 자료 7,433개(검색용으로 나눈 글) 기반 AI 질의응답 시스템 |
 | **기간** | 2025.08 ~ 운영 중 |
 | **팀 구성** | 2인 공동 개발 |
 | **역할** | RAG 파이프라인 설계 및 구현, 검색 최적화, SSE 스트리밍, 프론트엔드/백엔드 풀스택 개발, EC2 배포 및 운영 |
 
-한국 식품 기업이 미국으로 수출할 때 필요한 FDA 규제 정보(라벨링, 검사, 통관, 알레르겐 등)를 AI가 공식 문서 기반으로 답변합니다. 6개 컬렉션에서 하이브리드 검색(Vector 60% + BM25 40%)으로 관련 문서를 찾고, 검색 결과가 부족할 경우 AgentWorkflow가 추가 정보를 수집한 뒤, 출처와 함께 답변을 생성합니다.
+한국 식품 기업이 미국으로 수출할 때 필요한 FDA 규제 정보(라벨링, 검사, 통관, 알레르겐 등)를 AI가 공식 문서 기반으로 답변합니다. 7개 컬렉션에서 관련 문서를 찾고(일반 질문은 Vector + BM25, 제품 질문은 Vector), 검색 결과가 부족할 경우 AgentWorkflow가 추가 정보를 수집한 뒤, 출처와 함께 답변을 생성합니다.
 
 ## 🏗️ 시스템 아키텍처
 
@@ -30,10 +30,9 @@ graph TB
     B --> C[Query Processor<br/>쿼리 증강 / 제품 추출 / 질문 분류]
     C -->|복합 질문| D[제품 동적 분해]
     C -->|일반 질문| E
-    D --> E[Parallel Search<br/>Guidance · FSVP · DWPE · eCFR · USC · GRAS<br/>컬렉션별 최대 5개 수집]
-    E --> F[하이브리드 평가<br/>Vector 60% + BM25 40%]
-    F --> G[Reranking<br/>Cross-Encoder]
-    G --> H{검색 결과 N≤2?}
+    D --> E[Parallel Search<br/>Guidance · FSVP · DWPE · eCFR · USC · GRAS · RPM]
+    E --> F[순위 병합<br/>Vector + BM25]
+    F --> H{검색 결과 N≤2?}
     H -->|충분| I[최종 답변 생성<br/>GPT-5.4 스트리밍]
     H -->|부족| J[AgentWorkflow<br/>FunctionAgent + FDA Tools]
     J --> I
@@ -45,32 +44,34 @@ graph TB
 
 | 기능 | 설명 |
 |------|------|
-| **하이브리드 검색** | Qdrant 벡터(60%) + Elasticsearch BM25(40%) 병렬 검색, Cross-Encoder Reranker로 정밀 재정렬 |
+| **하이브리드 검색** | PostgreSQL(pgvector) 벡터 검색과 BM25의 등수를 합침(RRF) |
 | **Split LLM 구조** | Agent(GPT-4.1) + 답변 생성(GPT-5.4) + 분류(GPT-5.4-nano) 분리로 비용/속도 최적화 |
 | **AgentWorkflow** | LlamaIndex FunctionAgent 기반, 검색 결과 부족 시(N≤2) 6개 컬렉션에서 도구 자동 선택 |
 | **SSE 토큰 스트리밍** | 실시간 답변 생성, 단계별 상태 표시 (검색 → 평가 → 생성) |
 | **Stop Generation** | 답변 중지 기능, 토큰 보존, 에러 가드 |
+| **대화 저장** | 질문, 답변, 그때 쓴 출처를 PostgreSQL에 저장. 새로고침해도 이어서 질문 가능 |
 | **출처 기반 답변** | Citation 표시, 컬렉션별 색상 뱃지, 참고자료 토글 |
 
 ## 🗂️ 데이터셋
 
-6개 컬렉션, 총 6,363건의 FDA 공식 문서:
+7개 컬렉션, 총 7,433개의 글 (긴 규정은 3,000자 이하로 나눔):
 
-| 컬렉션 | 문서 수 | 출처 |
+| 컬렉션 | 글 수 | 출처 |
 |--------|--------|------|
-| eCFR (연방규정집) | 1,523 | 미국 연방 전자규정집 |
-| DWPE (수입경보) | 987 | FDA Import Alerts |
-| FSVP (외국공급자검증) | 856 | FSVP 규정 |
-| Guidance (가이드라인) | 1,204 | FDA 산업 가이드라인 |
-| GRAS (안전물질) | 634 | GRAS 공지/청원 |
-| USC (연방법률) | 714 | 미국 연방법전 |
+| eCFR (연방규정집) | 4,543 | 미국 연방 전자규정집 21 CFR (2026-12-28 기준) |
+| Guidance (가이드라인) | 1,357 | FDA 산업 가이드라인 |
+| GRAS (안전물질) | 1,263 | GRAS 공지 |
+| RPM (업무 절차) | 150 | FDA Regulatory Procedures Manual |
+| USC (연방법률) | 58 | 미국 연방법전 21편 |
+| DWPE (수입경보) | 48 | FDA Import Alerts |
+| FSVP (외국공급자검증) | 14 | FSVP 규정 |
 
 ## 🔧 기술 스택
 
 | 분류 | 기술 |
 |------|------|
 | **AI/LLM** | GPT-5.4 (답변), GPT-4.1 (Agent), GPT-5.4-nano (분류/필터), LlamaIndex AgentWorkflow |
-| **검색** | Qdrant (벡터), Elasticsearch (BM25), Cross-Encoder Reranker, text-embedding-3-small |
+| **검색** | PostgreSQL + pgvector (벡터), BM25 (메모리), 임베딩은 text-embedding-3-small 또는 Qwen3-Embedding-8B |
 | **Backend** | FastAPI, SSE (Server-Sent Events), Python async |
 | **Frontend** | React, Tailwind CSS |
 | **배포** | Docker, AWS EC2, nginx (프로덕션 빌드) |
@@ -120,8 +121,10 @@ risk-killer/
 │       ├── agent.py            # LlamaIndex AgentWorkflow (FunctionAgent)
 │       ├── orchestrator.py     # 검색 파이프라인 오케스트레이션
 │       ├── tools.py            # FDA 도구 (6개 컬렉션)
-│       ├── hybrid_search.py    # 벡터 + BM25 병합
-│       └── reranker.py         # Cross-Encoder 재정렬
+│       ├── document_store.py   # 규정 자료 DB (PostgreSQL + pgvector)
+│       ├── embeddings.py       # 임베딩 모델 선택
+│       ├── bm25.py             # 키워드 검색
+│       └── hybrid_search.py    # 벡터 + BM25 병합
 └── docker-compose.yml
 ```
 

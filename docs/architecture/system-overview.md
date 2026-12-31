@@ -2,9 +2,9 @@
 
 ## 전체 구조
 ```
-Frontend (React) → Backend (FastAPI) → ReAct Agent → Qdrant Vector DB
+Frontend (React) → Backend (FastAPI) → ReAct Agent → PostgreSQL (pgvector)
                                     ↓
-                            6개 FDA 문서 컬렉션
+                            7개 FDA 문서 컬렉션
                                     ↓
                             벡터 검색 + LLM 답변
 ```
@@ -23,11 +23,13 @@ Frontend (React) → Backend (FastAPI) → ReAct Agent → Qdrant Vector DB
 - **orchestrator.py**: 에이전트 오케스트레이션
 - **memory.py**: 대화 기록 관리
 - **collection_strategy.py**: 컬렉션 선택 전략
-- **qdrant_client.py**: Qdrant DB 클라이언트
+- **document_store.py**: 규정 자료 DB(PostgreSQL + pgvector) 검색과 자료 넣기
+- **embeddings.py**: 임베딩 모델 선택 (OpenAI 또는 로컬 Qwen)
+- **bm25.py**: 키워드 검색
 
 ### Data Layer
-- **Qdrant Cloud**: 벡터 DB (7개 컬렉션)
-- **OpenAI**: 임베딩(text-embedding-3-small) + LLM (gpt-4o-mini)
+- **PostgreSQL + pgvector**: 글과 벡터 (7개 컬렉션). `scripts/load_documents.py`로 넣는다
+- **모델**: 역할별 설정은 `DECISIONS.md` 2장 참고
 - **벡터 검색**: similarity_top_k=5
 
 ## 정보 흐름
@@ -38,7 +40,7 @@ Frontend (React) → Backend (FastAPI) → ReAct Agent → Qdrant Vector DB
 5. 프론트엔드에 응답 반환 (citations 포함)
 
 ## 핵심 특징
-- **프로젝트별 대화 관리**: 각 프로젝트마다 독립적인 대화 기록 유지
+- **대화 저장**: 질문, 답변, 그때 쓴 출처를 PostgreSQL에 저장. 브라우저마다 자기 대화만 보임
 - **자율적 판단**: Agent가 스스로 적절한 컬렉션 선택
 - **한국어 지원**: 한국어 질문을 영어로 변환하여 검색
 - **PWA 지원**: 모바일 앱처럼 설치 가능

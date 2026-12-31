@@ -4,7 +4,7 @@
 
 ## 배경
 
-- 기존 Qdrant Cloud 클러스터가 삭제되어 벡터 DB를 새로 만들어야 한다.
+- 기존 Qdrant Cloud 클러스터가 삭제되어 2026-12-31에 PostgreSQL(pgvector)로 새로 만들었다.
 - `backend/data/*_export.json`을 점검한 결과, 원문 자체에 빈 곳이 많았다. 그대로 다시 올리면 같은 문제가 반복된다.
 - 챗봇은 본문이 빈 문서도 제목만으로 찾아와 인용한다. 읽을 내용이 없으면 LLM이 추측으로 채우고 출처 번호를 붙인다.
 
@@ -35,7 +35,7 @@
 - 새 파일은 `backend/data/ecfr_current.json`이다. 기존 `ecfr_export.json`은 교체를 결정할 때까지 그대로 둔다.
 - 최종 개정일은 공식 버전 기록(2017년 이후)을 우선 쓰고, 그 뒤 개정이 없으면 조항 끝의 이력을 쓴다. 확인할 수 없으면 비워 둔다.
 - 그림은 글자로 받을 수 없어 `[image omitted]`로 표시한다. 표는 행마다 `a | b | c` 형식으로 바꾼다.
-- 파트별 부록(Appendix)은 아직 포함하지 않았다. 대상 파트의 부록은 Part 101의 A~D 4개이며, 101.9가 영양성분표 서식으로 부록 B를 참조하므로 추가가 필요하다.
+- 파트별 부록(Appendix)은 넣지 않는다. 대상 파트의 부록은 Part 101의 A~D뿐인데, A는 비어 있고 B~D는 그림만 있어 넣을 글자가 없다.
 - 기존 데이터는 빈 본문 외에도 같은 문장이 반복된 조항이 있고, `Last Updated`가 조항별 날짜가 아니라 파트 공통 날짜인 경우가 많았다. 기존 파일의 날짜는 쓰지 않는다.
 
 ```bash
@@ -52,7 +52,7 @@ eCFR API는 요청이 몰리면 본문 대신 안내용 HTML을 돌려준다. �
 - **추가: 다른 기관 규정.** 원산지 표시(19 CFR 134), 육류·가금류 수입(9 CFR 327, 381). eCFR API로 받을 수 있다.
 - **보류: 한국산 식품 리콜 사례.** openFDA에서 조회되는 건수가 11건뿐이다.
 
-컬렉션을 추가할 때 이름을 고쳐야 하는 파일: `utils/agent.py`, `utils/tools.py`, `utils/collection_strategy.py`, `utils/elasticsearch_client.py`, `scripts/create_es_indices.py`, `scripts/import_to_elasticsearch.py`, `scripts/export_from_qdrant.py`. 추가하기 전에 한 곳에서 관리하도록 정리한다.
+컬렉션을 추가할 때 이름을 고쳐야 하는 파일: `utils/agent.py`, `utils/tools.py`, `utils/collection_strategy.py`, `scripts/load_documents.py`. 추가하기 전에 한 곳에서 관리하도록 정리한다.
 
 ## 공통 규칙
 
