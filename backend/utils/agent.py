@@ -432,14 +432,21 @@ allergens: allergen1, allergen2
 
     def _extract_product_name(self, query: str) -> str:
         """LLM을 사용하여 쿼리에서 제품명 추출"""
+        # 이어지는 질문은 앞 질문을 알아야 뜻이 분명하다
+        asked = [m.content for m in self.memory.messages if m.role == "user"] if self._is_followup(query) else []
+        previous = f'''Previous question, only to understand the query: "{asked[-1]}"
+Never return a food that appears only in the previous question.''' if asked else ""
         prompt = f"""
 Analyze this user query and determine if it contains a FOOD PRODUCT name.
 
+{previous}
 Query: "{query}"
 
 Rules:
 - Return ONLY the food product name if one exists
 - Return "None" if this is a general question (about regulations, procedures, concepts)
+- Return the food if the user asks how to make, label, sell, import or export it (for example "된장 라벨에는 무엇을 적나요?" -> 된장), even when the topic is allergens
+- Return "None" if the user only asks whether, why or since when a food belongs to a legal list or definition (for example "키위는 왜 알레르기 목록에 없나요?" -> None)
 - Examples of products: "김치", "새우튀김", "냉동만두", "chicken nuggets"
 - Examples of NOT products: "HACCP", "FDA", "규정", "절차", "라벨링"
 
@@ -559,6 +566,30 @@ Return only a JSON list of the alert numbers, or [] if none."""
             return " ".join(text.split()), ""
         return question.group(1).strip(), keywords.group(1).strip() if keywords else ""
 
+    @staticmethod
+    def _is_followup(query: str) -> bool:
+        """앞 대화를 이어서 묻는 질문인지 낱말로 짐작한다"""
+        indicators = ["그러면", "그럼", "그것", "그거", "그걸", "누구", "어디", "왜", "언제",
+                      "then", "who", "where", "why", "when", "which", "what about"]
+        return any(indicator in query.lower() for indicator in indicators)
+
+    @staticmethod
+    def _merge_followup_results(current: List[Dict], previous: List[Dict]) -> List[Dict]:
+        """
+        새로 찾은 글 6개 뒤에 앞 질문의 상위 글 2개를 붙인다.
+
+        답변은 앞에서부터 8개만 쓴다. 앞 질문의 글을 먼저 놓으면 새로 찾은 글이 하나도 쓰이지 않는다.
+        """
+        def key(result):
+            return result.get('title', '')[:50], result.get('text', '')[:50]
+
+        merged, seen = [], set()
+        for result in current[:6] + previous[:2] + current[6:] + previous[2:]:
+            if key(result) not in seen:
+                seen.add(key(result))
+                merged.append(result)
+        return merged[:12]
+
     def _augment_general_query(self, original_query: str) -> str:
         """일반 질문에 대한 LLM 쿼리 증강 (대화 컨텍스트 포함)"""
         
@@ -566,9 +597,7 @@ Return only a JSON list of the alert numbers, or [] if none."""
         conversation_context = self.memory.get_recent_context_summary()
         
         # 🆕 후속 질문 감지
-        followup_indicators = ["그러면", "그럼", "그것", "그거", "그걸", "누구", "어디", "왜", "언제", 
-                               "then", "who", "where", "why", "when", "which", "what about"]
-        is_followup = any(indicator in original_query.lower() for indicator in followup_indicators)
+        is_followup = self._is_followup(original_query)
         
         # 🆕 이전 답변에서 "statutory" 키워드 발견 + Who 질문이면 특별 처리
         is_who_question = any(w in original_query.lower() for w in ["누구", "who", "권한"])
@@ -746,37 +775,6 @@ Use the most relevant collections based on the product characteristics above.
             pass
         return {"cfr_references": citations, "sources": sources, "keywords": list(dict.fromkeys(keywords))}
 
-    def _extract_legal_references(self, results: List[Dict]) -> List[str]:
-        """검색 결과에서 법 조항/섹션 번호 추출"""
-        references = []
-        
-        for result in results[:5]:  # 상위 5개만 확인
-            text = result.get('text', '') + ' ' + result.get('title', '')
-            
-            # 정규식으로 법 조항 추출
-            # Section 201(qq), 21 CFR 101, 21 U.S.C. 343 등
-            patterns = [
-                r'Section\s+\d+\([a-z]+\)',  # Section 201(qq)
-                r'\d+\s+CFR\s+\d+\.\d+',     # 21 CFR 101.22
-                r'\d+\s+CFR\s+\d+',          # 21 CFR 101
-                r'\d+\s+U\.?S\.?C\.?\s+§?\s*\d+',  # 21 USC 343 또는 21 U.S.C. § 343
-            ]
-            
-            for pattern in patterns:
-                matches = re.findall(pattern, text, re.IGNORECASE)
-                references.extend(matches)
-        
-        # 중복 제거 및 정규화
-        seen = set()
-        unique_refs = []
-        for ref in references:
-            ref_normalized = ref.strip().replace('  ', ' ')
-            if ref_normalized not in seen:
-                seen.add(ref_normalized)
-                unique_refs.append(ref_normalized)
-        
-        return unique_refs[:5]  # 상위 5개만
-    
     def _format_parallel_results(self, results: List[Dict]) -> str:
         """병렬 검색 결과를 텍스트로 포맷"""
         if not results:
@@ -852,91 +850,9 @@ Use the most relevant collections based on the product characteristics above.
             if len(self.search_results_cache) > 2:
                 self.search_results_cache.pop(0)
             
-            # 🆕 후속 질문이고 이전 검색 결과가 있으면 병합
-            followup_indicators = ["그러면", "그럼", "그것", "그거", "그걸", "누구", "어디", "왜", "언제", 
-                                   "then", "who", "where", "why", "when", "which", "what about"]
-            is_followup = any(indicator in query.lower() for indicator in followup_indicators)
-            
-            if is_followup and len(self.search_results_cache) >= 2:
-                print(f"\n🔗 후속 질문 감지 - 이전 검색 결과 재사용")
-                previous_results = self.search_results_cache[-2]['results']
-                current_results = ranked_results
-                
-                # 🆕 이전 검색에서 사용한 컬렉션 재사용
-                previous_collections = list(set(r['collection'] for r in previous_results))
-                if previous_collections != collections:
-                    print(f"  🔄 이전 컬렉션 재사용: {previous_collections}")
-                    collections = list(set(collections + previous_collections))
-                
-                # 🆕 권한 관련 질문 감지
-                authority_keywords = ["권한", "누구", "who", "can", "cannot", "authority", "determines"]
-                is_authority_question = any(kw in query.lower() for kw in authority_keywords)
-                
-                # 🆕 이전 결과에서 고품질 문서 추출 (score > 0.5로 낮춤)
-                high_quality_docs = [r for r in previous_results if r.get('score', 0) > 0.5]
-                
-                # 🆕 권한 질문이면 authority 키워드 포함 문서 우선
-                if is_authority_question:
-                    authority_docs = [
-                        r for r in previous_results 
-                        if any(kw in r.get('text', '').lower() for kw in 
-                               ["authority", "congress", "statutory", "cannot", "must", "legislative"])
-                    ]
-                    if authority_docs:
-                        print(f"  🏛️ 권한 관련 문서 발견: {len(authority_docs)}개")
-                        # authority 문서를 최우선으로
-                        high_quality_docs = authority_docs + [d for d in high_quality_docs if d not in authority_docs]
-                
-                if high_quality_docs:
-                    print(f"  ⭐ 이전 고품질 문서: {len(high_quality_docs)}개 (점수 > 0.5)")
-                    for doc in high_quality_docs[:5]:
-                        print(f"     - {doc.get('title', 'N/A')[:50]}... (점수: {doc.get('score', 0):.3f})")
-                
-                # 🆕 이전 결과에서 법 조항/섹션 추출
-                legal_references = self._extract_legal_references(previous_results)
-                if legal_references:
-                    print(f"  📜 이전 문서에서 추출된 법 조항: {', '.join(legal_references[:3])}")
-                    
-                    if len(current_results) < 3:
-                        print(f"  🔍 현재 결과 부족({len(current_results)}개) - 법 조항으로 재검색")
-                        additional_query = " ".join(legal_references[:2])
-                        additional_results = orchestrator.parallel_search(
-                            query=additional_query,
-                            collections=collections,
-                            decomposition=decomposition
-                        )
-                        additional_ranked = orchestrator.merge_and_rank(additional_results)
-                        print(f"  ✅ 추가 검색 완료: {len(additional_ranked)}개 결과")
-                        current_results = list(current_results) + list(additional_ranked[:5])
-                
-                # 🆕 병합 전략: 고품질 문서 우선 + 이전 상위 결과 더 많이 + 현재 결과
-                merged_results = []
-                # 고품질 문서 최대 5개
-                merged_results.extend(high_quality_docs[:5])
-                
-                # 이전 결과에서 더 많이 가져오기 (5개 → 8개)
-                for r in previous_results[:8]:
-                    if r not in merged_results:
-                        merged_results.append(r)
-                        if len(merged_results) >= 8:
-                            break
-                
-                merged_results.extend(current_results)
-                
-                # 중복 제거 (더 관대한 기준)
-                seen_keys = set()
-                unique_results = []
-                for r in merged_results:
-                    title = r.get('title', '')[:50]
-                    text = r.get('text', '')[:50]  # 100 → 50으로 변경 (더 많은 유사 문서 허용)
-                    key = f"{title}|{text}"
-                    
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        unique_results.append(r)
-                
-                ranked_results = unique_results[:12]  # 10 → 12개로 증가
-                print(f"  ✅ 병합 완료: 고품질 {len(high_quality_docs[:5])}개 + 이전 {min(8-len(high_quality_docs[:5]), len(previous_results[:8]))}개 + 현재 {len(current_results)}개 → 총 {len(ranked_results)}개")
+            # 후속 질문이면 앞 질문의 자료를 뒤에 조금 덧붙인다
+            if self._is_followup(query) and len(self.search_results_cache) >= 2:
+                ranked_results = self._merge_followup_results(ranked_results, self.search_results_cache[-2]['results'])
             
             # 결과 충분성 평가 및 응답 생성
             if not extra_search_enabled() or self._is_parallel_result_sufficient(ranked_results, decomposition or {}):
@@ -1467,91 +1383,9 @@ Agent가 추가 수집한 정보:
             if len(self.search_results_cache) > 2:
                 self.search_results_cache.pop(0)
             
-            # 🆕 후속 질문 처리 (chat()과 동일한 로직)
-            followup_indicators = ["그러면", "그럼", "그것", "그거", "그걸", "누구", "어디", "왜", "언제", 
-                                   "then", "who", "where", "why", "when", "which", "what about"]
-            is_followup = any(indicator in query.lower() for indicator in followup_indicators)
-            
-            if is_followup and len(self.search_results_cache) >= 2:
-                print(f"\n🔗 후속 질문 감지 - 이전 검색 결과 재사용")
-                previous_results = self.search_results_cache[-2]['results']
-                current_results = ranked_results
-                
-                # 🆕 이전 검색에서 사용한 컬렉션 재사용
-                previous_collections = list(set(r['collection'] for r in previous_results))
-                if previous_collections != collections:
-                    print(f"  🔄 이전 컬렉션 재사용: {previous_collections}")
-                    collections = list(set(collections + previous_collections))
-                
-                # 🆕 권한 관련 질문 감지
-                authority_keywords = ["권한", "누구", "who", "can", "cannot", "authority", "determines"]
-                is_authority_question = any(kw in query.lower() for kw in authority_keywords)
-                
-                # 🆕 이전 결과에서 고품질 문서 추출 (score > 0.5로 낮춤)
-                high_quality_docs = [r for r in previous_results if r.get('score', 0) > 0.5]
-                
-                # 🆕 권한 질문이면 authority 키워드 포함 문서 우선
-                if is_authority_question:
-                    authority_docs = [
-                        r for r in previous_results 
-                        if any(kw in r.get('text', '').lower() for kw in 
-                               ["authority", "congress", "statutory", "cannot", "must", "legislative"])
-                    ]
-                    if authority_docs:
-                        print(f"  🏛️ 권한 관련 문서 발견: {len(authority_docs)}개")
-                        # authority 문서를 최우선으로
-                        high_quality_docs = authority_docs + [d for d in high_quality_docs if d not in authority_docs]
-                
-                if high_quality_docs:
-                    print(f"  ⭐ 이전 고품질 문서: {len(high_quality_docs)}개 (점수 > 0.5)")
-                    for doc in high_quality_docs[:5]:
-                        print(f"     - {doc.get('title', 'N/A')[:50]}... (점수: {doc.get('score', 0):.3f})")
-                
-                # 🆕 이전 결과에서 법 조항/섹션 추출
-                legal_references = self._extract_legal_references(previous_results)
-                if legal_references:
-                    print(f"  📜 이전 문서에서 추출된 법 조항: {', '.join(legal_references[:3])}")
-                    
-                    if len(current_results) < 3:
-                        print(f"  🔍 현재 결과 부족({len(current_results)}개) - 법 조항으로 재검색")
-                        additional_query = " ".join(legal_references[:2])
-                        additional_results = orchestrator.parallel_search(
-                            query=additional_query,
-                            collections=collections,
-                            decomposition=decomposition
-                        )
-                        additional_ranked = orchestrator.merge_and_rank(additional_results)
-                        print(f"  ✅ 추가 검색 완료: {len(additional_ranked)}개 결과")
-                        current_results = list(current_results) + list(additional_ranked[:5])
-                
-                # 🆕 병합 전략: 고품질 문서 우선 + 이전 상위 결과 더 많이 + 현재 결과
-                merged_results = []
-                # 고품질 문서 최대 5개
-                merged_results.extend(high_quality_docs[:5])
-                
-                # 이전 결과에서 더 많이 가져오기 (5개 → 8개)
-                for r in previous_results[:8]:
-                    if r not in merged_results:
-                        merged_results.append(r)
-                        if len(merged_results) >= 8:
-                            break
-                
-                merged_results.extend(current_results)
-                
-                # 중복 제거 (더 관대한 기준)
-                seen_keys = set()
-                unique_results = []
-                for r in merged_results:
-                    title = r.get('title', '')[:50]
-                    text = r.get('text', '')[:50]  # 100 → 50으로 변경 (더 많은 유사 문서 허용)
-                    key = f"{title}|{text}"
-                    
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        unique_results.append(r)
-                
-                ranked_results = unique_results[:12]  # 10 → 12개로 증가
-                print(f"  ✅ 병합 완료: 고품질 {len(high_quality_docs[:5])}개 + 이전 {min(8-len(high_quality_docs[:5]), len(previous_results[:8]))}개 + 현재 {len(current_results)}개 → 총 {len(ranked_results)}개")
+            # 후속 질문이면 앞 질문의 자료를 뒤에 조금 덧붙인다
+            if self._is_followup(query) and len(self.search_results_cache) >= 2:
+                ranked_results = self._merge_followup_results(ranked_results, self.search_results_cache[-2]['results'])
             
             # 4. 평가 시작 이벤트
             yield {
