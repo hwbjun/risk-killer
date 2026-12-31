@@ -31,6 +31,8 @@ services:
       - EMBED_MODEL=${EMBED_MODEL:-}
       - LOCAL_EMBED_URL=${LOCAL_EMBED_URL:-}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS}
+      # 비우면 로그인해야 쓸 수 있다. 공개 데모에서만 off
+      - LOGIN=${LOGIN:-}
       - PYTHONUNBUFFERED=1
     volumes:
       - ./backend:/app

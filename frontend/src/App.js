@@ -4,6 +4,8 @@ import Sidebar from './components/Sidebar.jsx';
 import MessageList from './components/MessageList.jsx';
 import InputBar from './components/InputBar.jsx';
 import HelpModal from './components/HelpModal.jsx';
+import LoginGate from './components/LoginGate.jsx';
+import { callApi, openStream, sendJson } from './api';
 import { Lightbulb } from 'lucide-react';
 import './App.css';
 
@@ -29,40 +31,10 @@ const STOPPED_TEXT = '(답변이 중단되었습니다)';
 const EMPTY_ANSWER = { error: ERROR_TEXT, stopped: STOPPED_TEXT, running: '(아직 답변이 끝나지 않았습니다)' };
 const DELETE_WARNING = '질문과 답변 기록이 모두 지워지고 되돌릴 수 없습니다.';
 
-// API URL 가져오기 헬퍼 함수
-const getApiUrl = () => {
-  // 빌드 시점 REACT_APP_API_URL이 있으면 그대로 사용 (로컬 개발용)
-  if (process.env.REACT_APP_API_URL) {
-    return process.env.REACT_APP_API_URL;
-  }
-
-  // 런타임 window.location 기반 동적 판단 (EC2 프로덕션 등)
-  const origin = window.location.origin;
-
-  // IP 직접 접속: :3001 → :8002 (docker-compose 포트 매핑과 일치)
-  if (origin.includes(':3001')) {
-    return origin.replace(':3001', ':8002');
-  }
-
-  // 도메인 접속: Nginx 리버스 프록시 뒤에 있다고 가정 → origin 그대로
-  return origin;
+// 로그인이 끝난 것은 LoginGate가 로그인 화면으로 알려 주므로 따로 알리지 않는다
+const alertFailure = (error, text) => {
+  if (error.status !== 401) alert(text);
 };
-
-// 서버는 쿠키로 브라우저를 구분하므로 요청마다 쿠키를 함께 보낸다
-const callApi = async (path, options = {}) => {
-  const response = await fetch(`${getApiUrl()}${path}`, { credentials: 'include', ...options });
-  if (!response.ok) {
-    const errorData = await response.json().catch(() => ({ detail: 'Unknown server error' }));
-    throw new Error(`HTTP error! status: ${response.status}, message: ${errorData.detail}`);
-  }
-  return response.json();
-};
-
-const postJson = (method, body) => ({
-  method,
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify(body)
-});
 
 // 저장된 질문과 답변을 화면의 메시지로 바꾼다
 const toMessages = (turns) => turns.flatMap(turn => [
@@ -77,7 +49,8 @@ const toMessages = (turns) => turns.flatMap(turn => [
   }
 ]);
 
-const FDAChatbot = () => {
+// user와 accountMenu는 로그인을 쓰지 않는 서버에서는 null이다. unsentRef에는 아직 답을 받지 못한 질문이 들어 있다
+const FDAChatbot = ({ user, accountMenu, unsentRef }) => {
   // PWA 상태 관리
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [showInstallPrompt, setShowInstallPrompt] = useState(false);
@@ -89,7 +62,7 @@ const FDAChatbot = () => {
   // 프로젝트 번호별 메시지. 아직 불러오지 않은 프로젝트는 들어 있지 않다
   const [projectMessages, setProjectMessages] = useState({});
 
-  const [inputMessage, setInputMessage] = useState('');
+  const [inputMessage, setInputMessage] = useState(unsentRef.current?.owner === user?.id ? unsentRef.current?.text || '' : '');
   const [isGenerating, setIsGenerating] = useState(false);
   const [isUsingSSE, setIsUsingSSE] = useState(false); // SSE 사용 여부 추적
   const [elapsedTime, setElapsedTime] = useState(0);
@@ -202,7 +175,7 @@ const FDAChatbot = () => {
       setProjectMessages(prev => ({ ...prev, [projectId]: toMessages(turns) }));
     } catch (error) {
       console.error('대화 불러오기 오류:', error);
-      alert('저장된 대화를 불러오지 못했습니다. 잠시 후 새로고침해 주세요.');
+      alertFailure(error, '저장된 대화를 불러오지 못했습니다. 잠시 후 새로고침해 주세요.');
     }
   };
 
@@ -224,7 +197,7 @@ const FDAChatbot = () => {
   }, []);
 
   const saveProjectName = (projectId, name) =>
-    callApi(`/api/project/${projectId}`, postJson('PUT', { name }));
+    callApi(`/api/project/${projectId}`, sendJson('PUT', { name }));
 
   // 프로젝트를 저장하고 연다
   const addProject = async (name) => {
@@ -244,7 +217,7 @@ const FDAChatbot = () => {
       await addProject(name);
     } catch (error) {
       console.error('프로젝트 저장 오류:', error);
-      alert('프로젝트를 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      alertFailure(error, '프로젝트를 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');
     }
   };
 
@@ -256,7 +229,7 @@ const FDAChatbot = () => {
       setProjects(prev => prev.map(p => (p.id === project.id ? { ...p, name } : p)));
     } catch (error) {
       console.error('프로젝트 이름 변경 오류:', error);
-      alert('이름을 바꾸지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      alertFailure(error, '이름을 바꾸지 못했습니다. 잠시 후 다시 시도해 주세요.');
     }
   };
 
@@ -300,8 +273,7 @@ const FDAChatbot = () => {
 
   // 답변 모델 목록을 받아온다. 실패하면 스위치를 숨기고 서버의 기본 모델을 쓴다.
   useEffect(() => {
-    fetch(`${getApiUrl()}/api/models`)
-      .then(res => (res.ok ? res.json() : { choices: [] }))
+    callApi('/api/models')
       .then(({ choices }) => {
         setModelChoices(choices);
         setAnswerModel(choices[0]?.id || null);
@@ -314,16 +286,10 @@ const FDAChatbot = () => {
     const setMessages = (change) => updateMessages(projectId, change);
 
     return new Promise((resolve, reject) => {
-      const query = encodeURIComponent(message);
-      const modelParam = answerModel ? `&model=${encodeURIComponent(answerModel)}` : '';
-      const url = `${getApiUrl()}/api/chat/stream?query=${query}&project_id=${projectId}${modelParam}`;
-      
-      console.log('SSE 연결 시작:', url);
-      
       // SSE 사용 표시 (기존 로딩 박스 숨김)
       setIsUsingSSE(true);
       
-      const eventSource = new EventSource(url, { withCredentials: true });
+      const eventSource = openStream('/api/chat/stream', { message, project_id: projectId, model: answerModel });
       eventSourceRef.current = eventSource;  // 외부에서 중지 가능하도록 ref 저장
       
       // 상태 메시지를 저장할 임시 변수
@@ -507,20 +473,15 @@ const FDAChatbot = () => {
 
         eventSource.close();
         eventSourceRef.current = null;
-        reject(new Error('SSE 연결 오류'));
+        reject(e.error || new Error('SSE 연결 오류'));
       });
-      
-      // 연결 열림
-      eventSource.onopen = () => {
-        console.log('SSE 연결 성공');
-      };
     });
   };
 
   // 기존 API 호출 함수 (폴백용)
   const callChatAPI = async (message, projectId) => {
     try {
-      return await callApi('/api/chat', postJson('POST', {
+      return await callApi('/api/chat', sendJson('POST', {
         message,
         project_id: projectId,
         language: 'ko',
@@ -548,6 +509,7 @@ const FDAChatbot = () => {
     }
 
     setIsGenerating(true);
+    unsentRef.current = { owner: user?.id, text: message };  // 로그인이 끝나 있으면 다시 로그인한 뒤 입력창에 되살린다
 
     // 프로젝트가 없으면 질문을 이름으로 해서 만든다
     let project = currentProject;
@@ -558,7 +520,7 @@ const FDAChatbot = () => {
       await loadingRef.current;
     } catch (error) {
       console.error('프로젝트 저장 오류:', error);
-      alert('서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      alertFailure(error, '서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.');
       setIsGenerating(false);
       return;
     }
@@ -581,6 +543,7 @@ const FDAChatbot = () => {
       stopTimer();
       setIsUsingSSE(false); // SSE 사용 해제
       console.error('메시지 전송 오류:', error);
+      if (error.status === 401) return;
       
       // SSE 실패 시 기존 API로 폴백
       console.log('SSE 실패, 기존 API로 폴백 시도...');
@@ -622,11 +585,13 @@ const FDAChatbot = () => {
     } finally {
       setIsGenerating(false);
     }
+    unsentRef.current = null;
   };
 
-  // 컴포넌트 언마운트 시 타이머 정리
+  // 컴포넌트 언마운트 시 타이머와 답변 연결 정리
   useEffect(() => {
     return () => {
+      eventSourceRef.current?.close();
       if (timerRef.current) {
         clearInterval(timerRef.current);
       }
@@ -648,7 +613,7 @@ const FDAChatbot = () => {
       updateMessages(currentId, () => []);
     } catch (error) {
       console.error('대화 초기화 API 호출 오류:', error);
-      alert('대화를 지우지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      alertFailure(error, '대화를 지우지 못했습니다. 잠시 후 다시 시도해 주세요.');
     }
   };
 
@@ -714,14 +679,15 @@ const FDAChatbot = () => {
   // 시간대별 인사말 생성
   const getGreeting = () => {
     const hour = new Date().getHours();
+    const name = user?.name || '사용자';
     if (hour < 6) {
-      return "좋은 새벽이에요, 사용자님";
+      return `좋은 새벽이에요, ${name}님`;
     } else if (hour < 12) {
-      return "좋은 아침이에요, 사용자님";
+      return `좋은 아침이에요, ${name}님`;
     } else if (hour < 18) {
-      return "좋은 오후에요, 사용자님";
+      return `좋은 오후에요, ${name}님`;
     } else {
-      return "좋은 저녁이에요, 사용자님";
+      return `좋은 저녁이에요, ${name}님`;
     }
   };
 
@@ -886,7 +852,7 @@ const FDAChatbot = () => {
       await callApi(`/api/project/${projectId}`, { method: 'DELETE' });
     } catch (error) {
       console.error('프로젝트 삭제 API 호출 오류:', error);
-      alert('프로젝트를 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      alertFailure(error, '프로젝트를 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.');
       return;
     }
 
@@ -953,6 +919,7 @@ const FDAChatbot = () => {
         modelChoices={modelChoices}
         answerModel={answerModel}
         onSelectModel={setAnswerModel}
+        accountMenu={accountMenu}
       />
 
       {/* 메인 컨텐츠 - 넓은 레이아웃 */}
@@ -973,4 +940,14 @@ const FDAChatbot = () => {
   );
 };
 
-export default FDAChatbot;
+// 사람이 바뀌면 key가 달라져 앞사람의 대화가 화면에 남지 않는다
+const App = () => {
+  const unsentRef = useRef(null);
+  return (
+    <LoginGate>
+      {({ user, accountMenu }) => <FDAChatbot key={user?.id} user={user} accountMenu={accountMenu} unsentRef={unsentRef} />}
+    </LoginGate>
+  );
+};
+
+export default App;

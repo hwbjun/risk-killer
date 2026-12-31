@@ -2,7 +2,7 @@
 """
 대화와 답변 기록을 저장한다.
 
-- 대화는 주인(owner)에게만 보인다. 로그인이 없는 동안은 main.py가 브라우저마다 주는 임의의 값이 주인이다
+- 대화는 주인(owner)에게만 보인다. 주인은 로그인을 쓰면 계정, 쓰지 않으면 브라우저다(utils/login.py)
 - 답변마다 그때 쓴 출처 글을 통째로 남긴다. 규정 자료가 바뀐 뒤에도 무엇을 보고 답했는지 확인할 수 있다
 - 대화를 지우면 답변 기록도 함께 지워진다
 """
@@ -77,6 +77,15 @@ class ConversationStore:
     def clear(self, owner: str, conversation_id: int):
         """대화는 남기고 질문과 답변만 지운다"""
         self._run("DELETE FROM turns WHERE owner = :owner AND conversation_id = :id", owner=owner, id=conversation_id)
+
+    def move(self, old_owner: str, new_owner: str) -> int:
+        """대화의 주인을 바꾸고 옮긴 수를 돌려준다"""
+        owners = {"old": old_owner, "new": new_owner}
+        with self.engine.begin() as c:
+            c.execute(text("INSERT INTO conversations (owner, id, name, created_at) "
+                           "SELECT :new, id, name, created_at FROM conversations WHERE owner = :old ON CONFLICT DO NOTHING"), owners)
+            c.execute(text("UPDATE turns SET owner = :new WHERE owner = :old"), owners)
+            return c.execute(text("DELETE FROM conversations WHERE owner = :old"), {"old": old_owner}).rowcount
 
     # --- 질문과 답변 ---
 

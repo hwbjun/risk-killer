@@ -16,6 +16,9 @@ psycopg[binary]>=3.2
 # 키워드 검색(BM25)의 단어 나누기
 regex>=2023.0.0
 
+# 로그인 비밀번호 보관 (Argon2id)
+argon2-cffi>=25.1.0
+
 python-dotenv>=1.0.0
 httpx>=0.25.2
 

@@ -3,7 +3,7 @@ import { Plus, X, BookOpen, MessageSquare, Menu } from 'lucide-react';
 import TermDictionary from './TermDictionary';
 import ModelSwitch from './ModelSwitch';
 
-const Sidebar = ({ projects, onCreateProject, onSelectProject, onDeleteProject, modelChoices, answerModel, onSelectModel }) => {
+const Sidebar = ({ projects, onCreateProject, onSelectProject, onDeleteProject, modelChoices, answerModel, onSelectModel, accountMenu }) => {
   const [activeTab, setActiveTab] = useState('projects');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
@@ -136,6 +136,7 @@ const Sidebar = ({ projects, onCreateProject, onSelectProject, onDeleteProject, 
         </div>
 
         <ModelSwitch choices={modelChoices} value={answerModel} onChange={onSelectModel} />
+        {accountMenu}
       </div>
     </>
   );

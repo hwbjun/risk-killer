@@ -1,26 +1,27 @@
 # main.py
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.concurrency import iterate_in_threadpool, run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Dict, Optional, List
 import os
-import re
-import secrets
 from dotenv import load_dotenv
 import logging
 import json
 import asyncio
 
+load_dotenv()
+
+from utils.accounts import AccountStore
 from utils.agent import FDAAgent
 from utils.conversations import ConversationStore
+from utils.login import check_member, owner_of, router as login_router
 from utils.models import answer_choices, model_label, model_name
 import time
 from datetime import datetime
 from utils.orchestrator import initialize_global_services
 from sse_starlette import EventSourceResponse
 
-load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -41,25 +42,15 @@ app.add_middleware(
 try:
     FDAAgent()
     conversations = ConversationStore()
+    accounts = AccountStore()
     logger.info("FDA ReAct Agent initialized successfully.")
 except Exception as e:
     logger.error(f"Failed to initialize FDA Agent: {e}")
-    conversations = None
+    conversations = accounts = None
 
-VISITOR_COOKIE = "risk_killer_visitor"
-
-def visitor(request: Request, response: Response) -> str:
-    """
-    브라우저마다 추측할 수 없는 값을 하나 준다. 로그인이 없는 동안 대화의 주인을 이 값으로 정한다.
-    
-    쓸 때마다 1년씩 늘어난다. 쿠키를 지우면 저장된 대화를 다시 볼 수 없다.
-    """
-    value = request.cookies.get(VISITOR_COOKIE, "")
-    if not re.fullmatch(r"[\w-]{43}", value, re.ASCII):
-        value = secrets.token_urlsafe(32)
-    https = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
-    response.set_cookie(VISITOR_COOKIE, value, max_age=365 * 24 * 3600, httponly=True, samesite="lax", secure=https)
-    return value
+app.state.conversations = conversations
+app.state.accounts = accounts
+app.include_router(login_router)
 
 def _begin(owner: str, project_id: Optional[int], question: str, model: Optional[str]):
     """앞 대화를 불러온 에이전트와 저장한 질문의 번호. project_id가 없으면 저장하지 않는다"""
@@ -106,7 +97,7 @@ async def startup_event():
 async def root():
     return {"message": "FDA Export Assistant API - ReAct Agent"}
 
-@app.get("/api/models")
+@app.get("/api/models", dependencies=[Depends(check_member)])
 def list_answer_models():
     """화면의 답변 모델 스위치에 쓸 목록"""
     return {"choices": answer_choices()}
@@ -140,7 +131,7 @@ def _extract_citations(text: str) -> Dict[str, List]:
 
 
 @app.post("/api/chat", response_model=ChatResponse)
-def chat(request: ChatRequest, owner: str = Depends(visitor)):
+def chat(request: ChatRequest, owner: str = Depends(owner_of)):
     # 요청 시작 시간
     request_start_time = time.time()
 
@@ -150,7 +141,7 @@ def chat(request: ChatRequest, owner: str = Depends(visitor)):
     turn_id = None
     
     try:
-        logger.info(f"프로젝트 {request.project_id}에서 질문 처리: {request.message}")
+        logger.info(f"프로젝트 {request.project_id}에서 질문 처리")
         agent, turn_id = _begin(owner, request.project_id, request.message, request.model)
         
         # 에이전트 실행 시간 측정
@@ -218,12 +209,12 @@ class ProjectName(BaseModel):
     name: str
 
 @app.get("/api/projects")
-def list_projects(owner: str = Depends(visitor)):
-    """이 브라우저에서 만든 프로젝트 목록"""
+def list_projects(owner: str = Depends(owner_of)):
+    """내 프로젝트 목록"""
     return conversations.list(owner)
 
 @app.put("/api/project/{project_id}")
-def save_project(project_id: int, project: ProjectName, owner: str = Depends(visitor)):
+def save_project(project_id: int, project: ProjectName, owner: str = Depends(owner_of)):
     """프로젝트를 만들거나 이름을 바꾼다"""
     name = project.name.strip()
     if not name:
@@ -232,31 +223,35 @@ def save_project(project_id: int, project: ProjectName, owner: str = Depends(vis
     return {"message": "저장했습니다."}
 
 @app.get("/api/project/{project_id}/messages")
-def project_messages(project_id: int, owner: str = Depends(visitor)):
+def project_messages(project_id: int, owner: str = Depends(owner_of)):
     """저장된 질문과 답변"""
     return conversations.turns(owner, project_id)
 
 @app.delete("/api/project/{project_id}")
-def delete_project(project_id: int, owner: str = Depends(visitor)):
+def delete_project(project_id: int, owner: str = Depends(owner_of)):
     """프로젝트와 답변 기록을 모두 지운다"""
     conversations.delete(owner, project_id)
     return {"message": "프로젝트가 삭제되었습니다."}
 
 @app.post("/api/project/{project_id}/reset")
-def reset_project_conversation(project_id: int, owner: str = Depends(visitor)):
+def reset_project_conversation(project_id: int, owner: str = Depends(owner_of)):
     """프로젝트는 남기고 질문과 답변 기록만 지운다"""
     conversations.clear(owner, project_id)
     return {"message": "대화 히스토리가 초기화되었습니다."}
 
-@app.get("/api/chat/stream")
-async def chat_stream(response: Response, query: str, project_id: Optional[int] = None, model: Optional[str] = None,
-                      owner: str = Depends(visitor)):
-    """SSE를 사용한 스트리밍 채팅 엔드포인트"""
+@app.post("/api/chat/stream")
+async def chat_stream(request: ChatRequest, response: Response, owner: str = Depends(owner_of)):
+    """
+    SSE를 사용한 스트리밍 채팅 엔드포인트.
+
+    질문은 주소가 아니라 본문으로 받는다. 주소에 실으면 서버 접속 기록에 남고, 바깥 링크로도 질문을 보내게 할 수 있다.
+    """
+    query, project_id, model = request.message, request.project_id, request.model
     if not conversations:
         raise HTTPException(status_code=500, detail="Agent is not available.")
     _check_model(model)
     
-    logger.info(f"SSE 스트리밍 요청: query='{query}', project_id={project_id}")
+    logger.info(f"SSE 스트리밍 요청: project_id={project_id}")
     
     async def event_generator():
         """SSE 이벤트를 생성하는 비동기 제너레이터"""
@@ -301,7 +296,7 @@ async def chat_stream(response: Response, query: str, project_id: Optional[int] 
             # 사용자가 답변을 멈추거나 화면을 닫으면 그때까지 쓴 글을 남긴다
             _finish(turn_id, status, answer)
     
-    return EventSourceResponse(event_generator(), headers=dict(response.headers))  # visitor가 정한 쿠키를 함께 보낸다
+    return EventSourceResponse(event_generator(), headers=dict(response.headers))  # owner_of가 정한 쿠키를 함께 보낸다
 
 if __name__ == "__main__":
     import uvicorn
